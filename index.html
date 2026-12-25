@@ -4381,6 +4381,22 @@ function prepareAllProfileMigrations(
  };
 }
 
+function canonicalCloudValue(value){
+    if(value===null||typeof value!=='object'){
+        return value;
+    }
+    if(typeof value.toJSON==='function'){
+        return canonicalCloudValue(value.toJSON());
+    }
+    if(Array.isArray(value)){
+        return value.map(canonicalCloudValue);
+    }
+    return Object.fromEntries(
+        Object.keys(value).sort().map(
+            key=>[key,canonicalCloudValue(value[key])]
+        )
+    );
+}
 async function commitVerifiedLoginSnapshot(
  uid,ref,expectedCloud,nextData
 ){
@@ -4397,8 +4413,7 @@ async function commitVerifiedLoginSnapshot(
 
   const actual=latest.exists()?latest.data():null;
 
-  if(JSON.stringify(actual)!==
-     JSON.stringify(expectedCloud)){
+  if(JSON.stringify(canonicalCloudValue(actual))!==JSON.stringify(canonicalCloudValue(expectedCloud))){
    throw new Error(
     '다른 기기에서 기록이 변경되었어요. 다시 연결해 주세요.'
    );

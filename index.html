@@ -4429,6 +4429,41 @@ async function commitVerifiedLoginSnapshot(
 }
 
 function exportFullProfileMigrationBackup(uid){
+    if(currentUid!==uid||auth.currentUser?.uid!==uid){
+        throw new Error('Account context changed');
+    }
+
+    const key='ilbbangFullProfileArchiveV1:'+encodeURIComponent(uid);
+    const raw=localStorage.getItem(key);
+
+    if(!raw){
+        throw new Error('원본 백업을 찾을 수 없어요.');
+    }
+
+    const backup=JSON.parse(raw);
+
+    if(backup.uid!==uid){
+        throw new Error('백업 계정이 일치하지 않아요.');
+    }
+
+    const filename='Ilbbang1-AllProfiles-Backup-'+
+        new Date().toISOString().replace(/[:.]/g,'-')+'.json';
+
+    if(window.IlbbangAndroid &&
+       typeof window.IlbbangAndroid.saveBackup==='function'){
+
+        if(raw.length>5000000){
+            throw new Error('백업 파일 용량 제한을 초과했어요.');
+        }
+
+        window.IlbbangAndroid.saveBackup(raw,filename);
+        return filename;
+    }
+
+    return exportFullProfileMigrationBackupBrowser(uid);
+}
+
+function exportFullProfileMigrationBackupBrowser(uid){
  if(typeof uid!=='string'||!uid.trim()){
   throw new Error('Account identity required');
  }

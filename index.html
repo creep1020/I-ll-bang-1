@@ -4758,7 +4758,12 @@ async function loadAndMergeCloud(user) {
     }, listenerError => message('실시간 동기화 연결이 끊겼어요: ' + listenerError.message));
   } catch (error) {
     syncReady = false;
-    status('클라우드 연결 실패 · 현재 기기의 기록은 그대로 보존되어 있어요.');
+    console.error('ILBBANG CLOUD ERROR',error);
+status(
+ '클라우드 연결 실패 · 기존 기록 보존\n'+
+ (error?.code||error?.name||'Error')+
+ ': '+(error?.message||String(error))
+);
     message('연결 오류: ' + error.message + ' (Firestore 데이터베이스와 보안 규칙을 확인해 주세요.)');
   }
 }

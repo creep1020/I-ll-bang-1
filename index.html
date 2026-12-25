@@ -4296,7 +4296,33 @@ function persistFullProfileMigrationBackup(backup){
      JSON.stringify(saved.originalLocal)!==
      JSON.stringify(backup.originalLocal)||
      saved.localProfileId!==backup.localProfileId){
-   throw new Error('Full backup conflict: original preserved');
+   const archiveKey=key+':history:'+
+    encodeURIComponent(saved.createdAt||'original');
+
+const archived=localStorage.getItem(archiveKey);
+
+if(archived!==null&&archived!==existing){
+    throw new Error('Archive conflict: original preserved');
+}
+
+if(archived===null){
+    localStorage.setItem(archiveKey,existing);
+}
+
+if(localStorage.getItem(archiveKey)!==existing){
+    throw new Error('Original archive verification failed');
+}
+
+const latestPayload=JSON.stringify(backup);
+
+localStorage.setItem(key,latestPayload);
+
+if(localStorage.getItem(key)!==latestPayload){
+    localStorage.setItem(key,existing);
+    throw new Error('Latest backup verification failed');
+}
+
+return JSON.parse(latestPayload);
   }
 
   return saved;

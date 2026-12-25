@@ -185,7 +185,7 @@ const iso=d=>[d.getFullYear(),String(d.getMonth()+1).padStart(2,'0'),String(d.ge
 let previewDay=null,viewMode='ko',calendarDate=new Date(today.getFullYear(),today.getMonth(),1);
 const RECORD_EDITS_KEY='ilbbangSeq600RecordEdits';
 function readRecords(){try{const r=JSON.parse(localStorage.getItem('ilbbangSeq600Records')||'{}');for(const [k,v] of Object.entries(readMap(RECORD_EDITS_KEY)))if(v.done)r[k]=true;else delete r[k];return r}catch(e){return {}}}
-function changeRecords(next){const old=readRecords(),edits=readMap(RECORD_EDITS_KEY);for(const k of new Set([...Object.keys(old),...Object.keys(next)]))if(!!old[k]!==!!next[k])edits[k]={done:!!next[k],at:Date.now()};writeMap(RECORD_EDITS_KEY,edits);writeMap('ilbbangSeq600Records',next);}
+function changeRecordsOriginal(next){const old=readRecords(),edits=readMap(RECORD_EDITS_KEY);for(const k of new Set([...Object.keys(old),...Object.keys(next)]))if(!!old[k]!==!!next[k])edits[k]={done:!!next[k],at:Date.now()};writeMap(RECORD_EDITS_KEY,edits);writeMap('ilbbangSeq600Records',next);}
 function editStudyRecords(){const panel=$('parentSettingsPanel');if(panel){if(panel.style.display==='none')$('parentSettingsOpen').click();panel.scrollIntoView({behavior:'smooth',block:'start'});}else alert('로그인 후 부모 관리에서 수정해 주세요.');}
 
 function startDate(){let v=$('startDate').value||localStorage.getItem('ilbbangSeq600Start')||iso(today);return new Date(v+'T00:00:00')}
@@ -201,17 +201,1421 @@ const DAILY_REVIEW_KEY='ilbbangSeq600DailyReview';
 const REVIEW_RESET_KEY='ilbbangSeq600ReviewResetAt';
 const REVIEW_INTERVALS=[1,3,7,14,30];
 function addDaysISO(dateString,days){const d=new Date((dateString||iso(today))+'T12:00:00');d.setDate(d.getDate()+days);return iso(d);}
+const REGULAR_REVIEW_INTERVALS=[1,2,3,5,7];
+
+function regularStudyDates(records=readRecords()){
+ const result={};
+ const todayKey=iso(today);
+
+ for(const [recordKey,done] of Object.entries(records)){
+  if(done!==true)continue;
+
+  const parts=recordKey.split('|');
+  if(parts.length!==2)continue;
+
+  const date=parts[0],day=Number(parts[1]);
+
+  if(!/^\d{4}-\d{2}-\d{2}$/.test(date))continue;
+  if(!Number.isInteger(day)||day<1||day>30)continue;
+  if(date>todayKey)continue;
+
+  const parsed=new Date(date+'T12:00:00');
+  if(!Number.isFinite(parsed.getTime())||iso(parsed)!==date)continue;
+
+  if(!result[day]||date<result[day]){
+   result[day]=date;
+  }
+ }
+
+ return result;
+}
+
+function regularReviewDates(studyDate){
+ return REGULAR_REVIEW_INTERVALS.map(
+  offset=>addDaysISO(studyDate,offset)
+ );
+}
+
+function regularReviewCalendar(records=readRecords()){
+ const dates=regularStudyDates(records);
+
+ return Object.entries(dates).map(([day,date])=>({
+  day:Number(day),
+  studyDate:date,
+  reviewDates:regularReviewDates(date),
+  sentenceNos:(DATA[Number(day)-1]?.items||[])
+   .map(item=>Number(item.no))
+ })).sort((a,b)=>a.day-b.day);
+}
+
+const REGULAR_REVIEW_KEY='ilbbangSeq600RegularReview';
+
+function regularReviewHistory(){
+ return readMap(REGULAR_REVIEW_KEY);
+}
+
+function regularReviewCandidates(
+ records=readRecords(),
+ history=regularReviewHistory()
+){
+ const todayKey=iso(today);
+ const candidates=[];
+
+ for(const lesson of regularReviewCalendar(records)){
+  if(lesson.studyDate>=todayKey)continue;
+
+  for(const no of lesson.sentenceNos){
+   const id=lesson.studyDate+'|'+lesson.day+'|'+no;
+   const entry=history[id]||{};
+
+   if(entry.graduated===true)continue;
+
+   const completed=new Set(
+    Array.isArray(entry.completedOffsets)
+     ?entry.completedOffsets.map(Number):[]
+   );
+
+   const dueOffsets=REGULAR_REVIEW_INTERVALS.filter(
+    (offset,index)=>
+     lesson.reviewDates[index]<=todayKey&&
+     !completed.has(offset)
+   );
+
+   if(!dueOffsets.length)continue;
+
+   candidates.push({
+    id,
+    no,
+    day:lesson.day,
+    studyDate:lesson.studyDate,
+    offset:dueOffsets[0],
+    dueDate:addDaysISO(lesson.studyDate,dueOffsets[0]),
+    overdue:dueOffsets.length
+   });
+  }
+ }
+
+ return candidates;
+}
+
+const REGULAR_GRADUATION_SCORE=80;
+const REGULAR_GRADUATION_STREAK=3;
+
+function regularGraduationStatus(results=[]){
+ let streak=0;
+ const dates=new Set();
+
+ const ordered=results.slice().sort(
+  (a,b)=>String(a.date||'')
+   .localeCompare(String(b.date||''))
+ );
+
+ for(const result of ordered){
+  if(!result||!result.date)continue;
+  if(dates.has(result.date))continue;
+
+  dates.add(result.date);
+
+  if(
+   result.usedAnswer||
+   result.passed!==true||
+   !Number.isFinite(result.percent)||
+   result.percent<REGULAR_GRADUATION_SCORE
+  ){
+   streak=0;
+  }else{
+   streak++;
+  }
+
+  if(streak>=REGULAR_GRADUATION_STREAK){
+   return {
+    graduated:true,
+    streak:REGULAR_GRADUATION_STREAK,
+    graduatedDate:result.date
+   };
+  }
+ }
+
+ return {
+  graduated:false,
+  streak,
+  graduatedDate:null
+ };
+}
+
+function saveRegularReviewResult(no,percent,usedAnswer=false){
+ no=Number(no);
+
+ const history=regularReviewHistory();
+ const candidate=lessonBasedReviewCandidates(
+  readRecords(),history
+ ).find(x=>x.no===no);
+
+ if(!candidate)return false;
+
+ const todayKey=iso(today);
+ const entry=history[candidate.id]||{};
+
+ const results=Array.isArray(entry.results)
+  ?entry.results.slice():[];
+
+ if(results.some(x=>x&&x.date===todayKey)){
+  return false;
+ }
+
+ const score=Number.isFinite(percent)
+  ?Math.max(0,Math.min(100,percent)):null;
+
+ const passed=!usedAnswer&&score!==null&&score>=50;
+
+ const completed=new Set(
+  Array.isArray(entry.completedOffsets)
+   ?entry.completedOffsets.map(Number):[]
+ );
+
+ if(passed)completed.add(candidate.offset);
+
+ results.push({
+  date:todayKey,
+  offset:candidate.offset,
+  percent:score,
+  usedAnswer:!!usedAnswer,
+  passed,
+  source:'lesson-based-review',
+  at:new Date().toISOString()
+ });
+
+ const graduation=regularGraduationStatus(results);
+
+ history[candidate.id]={
+  ...entry,
+  no,
+  day:candidate.day,
+  studyDate:candidate.studyDate,
+  completedOffsets:[...completed].sort((a,b)=>a-b),
+  results,
+  highScoreStreak:graduation.streak,
+  graduated:graduation.graduated,
+  graduatedDate:graduation.graduatedDate,
+  graduationReason:graduation.graduated
+   ?'three-consecutive-high-scores':null,
+  updatedAt:new Date().toISOString()
+ };
+
+ writeMap(REGULAR_REVIEW_KEY,history);
+
+ return true;
+}
+const LESSON_GRADUATION_MIN_SESSIONS=7;
+
+function lessonReviewProgress(
+ day,
+ records=readRecords(),
+ history=regularReviewHistory()
+){
+ day=Number(day);
+
+ const lesson=regularReviewCalendar(records)
+  .find(x=>x.day===day);
+
+ if(!lesson){
+  return {
+   day,
+   learned:false,
+   studyCount:0,
+   reviewCount:0,
+   totalSessions:0,
+   graduated:false
+  };
+ }
+
+ const reviewDates=new Set();
+ let completedSentences=0;
+ const todayKey=iso(today);
+
+ for(const no of lesson.sentenceNos){
+  const id=lesson.studyDate+'|'+day+'|'+no;
+  const entry=history[id]||{};
+
+  const results=Array.isArray(entry.results)
+   ?entry.results:[];
+
+  for(const result of results){
+   if(!result||typeof result.date!=='string')continue;
+   if(result.date<=lesson.studyDate)continue;
+   if(result.date>todayKey)continue;
+   if(result.usedAnswer||result.passed!==true)continue;
+   if(!Number.isFinite(result.percent))continue;
+   if(result.percent<50)continue;
+
+   reviewDates.add(result.date);
+  }
+
+  const completed=new Set(
+   Array.isArray(entry.completedOffsets)
+    ?entry.completedOffsets.map(Number):[]
+  );
+
+  const cycleComplete=REGULAR_REVIEW_INTERVALS
+   .every(offset=>completed.has(offset));
+
+  if(entry.graduated===true||cycleComplete){
+   completedSentences++;
+  }
+ }
+
+ const studyCount=1;
+ const reviewCount=reviewDates.size;
+ const totalSessions=studyCount+reviewCount;
+
+ const cycleComplete=
+  lesson.sentenceNos.length>0&&
+  completedSentences===lesson.sentenceNos.length;
+
+ return {
+  day,
+  learned:true,
+  studyDate:lesson.studyDate,
+  studyCount,
+  reviewCount,
+  totalSessions,
+  completedSentences,
+  totalSentences:lesson.sentenceNos.length,
+  reviewDates:[...reviewDates].sort(),
+  cycleComplete,
+  graduated:cycleComplete&&
+   totalSessions>=LESSON_GRADUATION_MIN_SESSIONS
+ };
+}
+
+const LESSON_REVIEW_INTERVALS=[1,2,3,5,7,10];
+
+function lessonReviewSchedule(
+ day,
+ records=readRecords(),
+ history=regularReviewHistory()
+){
+ day=Number(day);
+
+ const lesson=regularReviewCalendar(records)
+  .find(x=>x.day===day);
+
+ if(!lesson)return null;
+
+ const todayKey=iso(today);
+ const dates=new Set();
+
+ for(const no of lesson.sentenceNos){
+  const id=lesson.studyDate+'|'+day+'|'+no;
+  const entry=history[id]||{};
+
+  for(const result of (
+   Array.isArray(entry.results)?entry.results:[]
+  )){
+   if(!result||typeof result.date!=='string')continue;
+   if(result.date<=lesson.studyDate)continue;
+   if(result.date>todayKey)continue;
+   if(result.usedAnswer||result.passed!==true)continue;
+   if(!Number.isFinite(result.percent))continue;
+   if(result.percent<50)continue;
+
+   dates.add(result.date);
+  }
+ }
+
+ const completed=[];
+ const reviewDates=[...dates].sort();
+
+ for(const date of reviewDates){
+  const index=completed.length;
+
+  if(index>=LESSON_REVIEW_INTERVALS.length)break;
+
+  const offset=LESSON_REVIEW_INTERVALS[index];
+  const dueDate=addDaysISO(lesson.studyDate,offset);
+
+  if(date>=dueDate){
+   completed.push({offset,dueDate,date});
+  }
+ }
+
+ const reviewCount=completed.length;
+ const graduated=reviewCount>=LESSON_REVIEW_INTERVALS.length;
+
+ const nextOffset=graduated
+  ?null:LESSON_REVIEW_INTERVALS[reviewCount];
+
+ const nextDueDate=graduated
+  ?null:addDaysISO(lesson.studyDate,nextOffset);
+
+ return {
+  day,
+  studyDate:lesson.studyDate,
+  studyCount:1,
+  reviewCount,
+  totalSessions:1+reviewCount,
+  completed,
+  graduated,
+  nextOffset,
+  nextDueDate,
+  due:!graduated&&nextDueDate<=todayKey,
+  reviewedToday:dates.has(todayKey)
+ };
+}
+
+function lessonBasedReviewCandidates(
+ records=readRecords(),
+ history=regularReviewHistory()
+){
+ const candidates=[];
+ const todayKey=iso(today);
+
+ for(const lesson of regularReviewCalendar(records)){
+  const schedule=lessonReviewSchedule(
+   lesson.day,records,history
+  );
+
+  if(!schedule)continue;
+  if(schedule.graduated||!schedule.due)continue;
+  if(schedule.reviewedToday)continue;
+
+  const attemptedToday=lesson.sentenceNos.some(no=>{
+   const id=lesson.studyDate+'|'+lesson.day+'|'+no;
+   const entry=history[id]||{};
+
+   const results=Array.isArray(entry.results)
+    ?entry.results:[];
+
+   return results.some(
+    result=>result&&result.date===todayKey
+   );
+  });
+
+  if(attemptedToday)continue;
+
+  const available=[];
+
+  for(const no of lesson.sentenceNos){
+   const id=lesson.studyDate+'|'+lesson.day+'|'+no;
+   const entry=history[id]||{};
+
+   const results=Array.isArray(entry.results)
+    ?entry.results:[];
+
+   if(results.some(x=>x&&x.date===todayKey))continue;
+
+   available.push({
+    id,
+    no,
+    day:lesson.day,
+    studyDate:lesson.studyDate,
+    offset:schedule.nextOffset,
+    dueDate:schedule.nextDueDate,
+    overdue:1,
+    graduated:entry.graduated===true
+   });
+  }
+
+  const active=available.filter(x=>!x.graduated);
+
+  candidates.push(...(
+   active.length?active:available
+  ));
+ }
+
+ return candidates;
+}
+
+function classifyLegacyFocusedReview(marked={},schedule={},scores={}){
+ const result={
+  keep:[],
+  remove:[],
+  unknown:[],
+  archive:{}
+ };
+
+ const numbers=new Set([
+  ...Object.keys(marked).filter(k=>marked[k]),
+  ...Object.keys(schedule)
+ ]);
+
+ for(const key of numbers){
+  const no=Number(key);
+
+  if(!Number.isInteger(no)||no<1||no>600){
+   continue;
+  }
+
+  const history=Object.entries(scores)
+   .filter(([id,v])=>
+    id.endsWith('|'+no)&&
+    v&&Number.isFinite(v.percent)&&
+    v.percent>=0&&v.percent<=100&&
+    v.source!=='recognition-error'&&
+    v.source!=='review-completion'&&
+    v.transcript!=='복습 정답 확인'&&
+    v.transcript!=='복습 말하기 통과'&&
+    (v.source==='study'||v.source==='review'||
+     (typeof v.transcript==='string'&&
+      v.transcript.trim().length>0))
+   )
+   .map(([id,v])=>({id,...v}))
+   .sort((a,b)=>
+    String(b.at||'').localeCompare(String(a.at||''))||
+    (Number(b.scoreOrder)||0)-(Number(a.scoreOrder)||0)
+   );
+
+  let streak=0;
+  let decision='unknown';
+  let reason='insufficient-evidence';
+
+  const ambiguous=history.some((v,i)=>
+   i>0&&v.at===history[i-1].at&&
+   (Number(v.scoreOrder)||0)===(Number(history[i-1].scoreOrder)||0)&&
+   (v.percent>=50)!==(history[i-1].percent>=50)
+  );
+
+  if(history.length&&!ambiguous&&
+     history.every(v=>Number.isFinite(Date.parse(v.at)))){
+
+   for(const v of history){
+    if(v.percent>=50)break;
+    streak++;
+
+    if(
+     (v.source==='study'||v.source==='review')&&
+     Number.isInteger(v.scoreOrder)&&v.scoreOrder>0&&
+     Number.isInteger(v.failStreak)&&v.failStreak>0
+    ){
+     streak+=Math.min(3,v.failStreak)-1;
+     break;
+    }
+
+    if(streak>=3)break;
+   }
+
+   streak=Math.min(3,streak);
+
+   if(streak>=3){
+    decision='keep';
+    reason='three-failures';
+   }else if(history[0].percent>=50){
+    decision='remove';
+    reason='latest-score-passed';
+   }else{
+    decision='remove';
+    reason='fewer-than-three-recorded-failures';
+   }
+  }
+
+  result[decision].push(no);
+
+  result.archive[no]={
+   marked:marked[key]||false,
+   schedule:schedule[key]||null,
+   evidence:history,
+   streak,
+   decision,
+   reason
+  };
+ }
+
+ return result;
+}
+
+const FOCUSED_MIGRATION_BACKUP_KEY=
+ 'ilbbangSeq600FocusedMigrationBackupV1';
+
+function buildFocusedMigrationBackup(
+ profileId,marked,schedule,scores,daily
+){
+ if(typeof profileId!=='string'||!profileId.trim()){
+  throw new Error('Profile identity required');
+ }
+
+ const clone=value=>JSON.parse(
+  JSON.stringify(value||{})
+ );
+
+ const original={
+  marked:clone(marked),
+  schedule:clone(schedule),
+  scores:clone(scores),
+  daily:clone(daily)
+ };
+
+ const classification=classifyLegacyFocusedReview(
+  original.marked,
+  original.schedule,
+  original.scores
+ );
+
+ return {
+  version:1,
+  profileId,
+  createdAt:new Date().toISOString(),
+  original,
+  classification
+ };
+}
+
+function storeFocusedMigrationBackup(
+ profileId,marked,schedule,scores,daily
+){
+ const all=readMap(FOCUSED_MIGRATION_BACKUP_KEY);
+
+ if(Object.prototype.hasOwnProperty.call(all,profileId)){
+  const existing=all[profileId];
+
+  if(!existing||
+     existing.profileId!==profileId||
+     existing.version!==1||
+     !existing.original){
+   throw new Error('Invalid migration backup');
+  }
+
+  return existing;
+ }
+
+ const backup=buildFocusedMigrationBackup(
+  profileId,marked,schedule,scores,daily
+ );
+
+ const next={
+  ...all,
+  [profileId]:backup
+ };
+
+ writeMap(FOCUSED_MIGRATION_BACKUP_KEY,next);
+
+ const verified=readMap(
+  FOCUSED_MIGRATION_BACKUP_KEY
+ )[profileId];
+
+ if(JSON.stringify(verified)!==JSON.stringify(backup)){
+  throw new Error('Migration backup verification failed');
+ }
+
+ return verified;
+}
+
+function rebuildLegacyFocusedReview(
+ backup,todayKey
+){
+ if(!backup||
+    backup.version!==1||
+    !backup.profileId||
+    !backup.original||
+    !backup.classification){
+  throw new Error('Verified backup required');
+ }
+
+ const clone=value=>JSON.parse(
+  JSON.stringify(value||{})
+ );
+
+ const original=clone(backup.original);
+ const classification=classifyLegacyFocusedReview(
+  original.marked,
+  original.schedule,
+  original.scores
+ );
+
+ const marked={};
+ const schedule={};
+ const daily=clone(original.daily);
+ const keep=new Set(
+  classification.keep.map(Number)
+ );
+
+ for(const no of keep){
+  marked[no]=true;
+
+  const previous=original.schedule[no]||{};
+
+  const dueDate=
+   typeof previous.dueDate==='string'&&
+   /^\d{4}-\d{2}-\d{2}$/.test(previous.dueDate)&&
+   Number.isFinite(Date.parse(previous.dueDate))
+   ?previous.dueDate
+   :addDaysISO(todayKey,1);
+
+  schedule[no]={
+   ...previous,
+   stage:0,
+   dueDate,
+   addedAt:previous.addedAt||todayKey,
+   attempts:Number(previous.attempts)||0
+  };
+ }
+
+ if(daily[todayKey]){
+  const state=daily[todayKey];
+
+  state.added=[
+   ...new Set(
+    (state.added||[]).map(Number)
+   )
+  ].filter(no=>keep.has(no));
+
+  // Preserve completed reviews and daily budget.
+  // Rebuild only the pending plan.
+  delete state.plan;
+ }
+
+ return {
+  profileId:backup.profileId,
+  marked,
+  schedule,
+  daily,
+  summary:{
+   kept:classification.keep.length,
+   removed:classification.remove.length,
+   archived:classification.unknown.length
+  }
+ };
+}
+
+const FOCUSED_MIGRATION_STATE_KEY=
+ 'ilbbangSeq600FocusedMigrationStateV1';
+
+function focusedMigrationCompleted(profileId){
+ if(typeof profileId!=='string'||!profileId.trim()){
+  return false;
+ }
+
+ const all=readMap(FOCUSED_MIGRATION_STATE_KEY);
+
+ if(!Object.prototype.hasOwnProperty.call(all,profileId)){
+  return false;
+ }
+
+ const state=all[profileId];
+
+ return !!(
+  state&&
+  state.profileId===profileId&&
+  state.version===1&&
+  state.completed===true&&
+  Number.isFinite(Date.parse(state.completedAt))
+ );
+}
+
+function markFocusedMigrationCompleted(
+ profileId,summary
+){
+ if(typeof profileId!=='string'||!profileId.trim()){
+  throw new Error('Profile identity required');
+ }
+
+ if(focusedMigrationCompleted(profileId)){
+  return false;
+ }
+
+ const backups=readMap(
+  FOCUSED_MIGRATION_BACKUP_KEY
+ );
+
+ const backup=backups[profileId];
+
+ if(!backup||
+    backup.profileId!==profileId||
+    backup.version!==1||
+    !backup.original){
+  throw new Error('Verified backup required');
+ }
+
+ const all=readMap(
+  FOCUSED_MIGRATION_STATE_KEY
+ );
+
+ const state={
+  version:1,
+  profileId,
+  completed:true,
+  completedAt:new Date().toISOString(),
+  summary:JSON.parse(JSON.stringify(summary||{}))
+ };
+
+ writeMap(
+  FOCUSED_MIGRATION_STATE_KEY,
+  {...all,[profileId]:state}
+ );
+
+ if(!focusedMigrationCompleted(profileId)){
+  throw new Error('Migration state verification failed');
+ }
+
+ return true;
+}
+
+function migrateFocusedReviewSnapshot(
+ profileId,snapshot,todayKey
+){
+ if(typeof profileId!=='string'||!profileId.trim()){
+  throw new Error('Profile identity required');
+ }
+
+ if(!snapshot||typeof snapshot!=='object'||
+    Array.isArray(snapshot)){
+  throw new Error('Invalid profile snapshot');
+ }
+
+ const next={...snapshot};
+
+ const stateKey=FOCUSED_MIGRATION_STATE_KEY;
+
+ function parseMap(key){
+  if(next[key]===undefined)return {};
+
+  const value=JSON.parse(next[key]);
+
+  if(!value||typeof value!=='object'||
+     Array.isArray(value)){
+   throw new Error('Invalid stored map: '+key);
+  }
+
+  return value;
+ }
+
+ const states=parseMap(stateKey);
+ const existing=states[profileId];
+
+ if(existing&&
+    existing.profileId===profileId&&
+    existing.version===1&&
+    existing.completed===true&&
+    Number.isFinite(Date.parse(existing.completedAt))){
+  return {
+   changed:false,
+   snapshot:next
+  };
+ }
+
+ const marked=parseMap('ilbbangSeq600Review');
+ const schedule=parseMap(REVIEW_SCHEDULE_KEY);
+ const scores=parseMap(SPEAKING_PASS_KEY);
+ const daily=parseMap(DAILY_REVIEW_KEY);
+
+ const backup=buildFocusedMigrationBackup(
+  profileId,marked,schedule,scores,daily
+ );
+
+ const rebuilt=rebuildLegacyFocusedReview(
+  backup,todayKey
+ );
+
+ next['ilbbangSeq600Review']=
+  JSON.stringify(rebuilt.marked);
+
+ next[REVIEW_SCHEDULE_KEY]=
+  JSON.stringify(rebuilt.schedule);
+
+ next[DAILY_REVIEW_KEY]=
+  JSON.stringify(rebuilt.daily);
+
+ const removals=parseMap(FOCUSED_REMOVALS_KEY);
+ const removedAt=new Date().toISOString();
+
+ for(const no of new Set([
+  ...backup.classification.remove,
+  ...backup.classification.unknown
+ ])){
+  const previous=removals[no];
+
+  if(previous&&
+     Date.parse(previous.at)>=Date.parse(removedAt)){
+   continue;
+  }
+
+  removals[no]={
+   no:Number(no),
+   at:removedAt,
+   reason:'legacy-migration'
+  };
+ }
+
+ next[FOCUSED_REMOVALS_KEY]=JSON.stringify(removals);
+
+ next[stateKey]=JSON.stringify({
+  ...states,
+  [profileId]:{
+   version:1,
+   profileId,
+   completed:true,
+   completedAt:new Date().toISOString(),
+   summary:rebuilt.summary
+  }
+ });
+
+ return {
+  changed:true,
+  profileId,
+  snapshot:next,
+  backup,
+  summary:rebuilt.summary
+ };
+}
+
+function persistScopedFocusedBackup(uid,profileId,backup){
+ if(typeof uid!=='string'||!uid.trim()){
+  throw new Error('Account identity required');
+ }
+
+ if(typeof profileId!=='string'||!profileId.trim()){
+  throw new Error('Profile identity required');
+ }
+
+ if(!backup||
+    backup.version!==1||
+    backup.profileId!==profileId||
+    !backup.original||
+    !backup.classification){
+  throw new Error('Invalid migration backup');
+ }
+
+ const key='ilbbangFocusedArchiveV1:'+
+  encodeURIComponent(uid)+':'+
+  encodeURIComponent(profileId);
+
+ const payload=JSON.stringify({
+  version:1,
+  uid,
+  profileId,
+  backup
+ });
+
+ const existing=localStorage.getItem(key);
+
+ if(existing!==null){
+  const saved=JSON.parse(existing);
+
+  if(saved.version!==1||
+     saved.uid!==uid||
+     saved.profileId!==profileId||
+     !saved.backup?.original||
+     !saved.backup?.classification){
+   throw new Error('Existing backup invalid');
+  }
+
+  if(JSON.stringify(saved.backup.original)!==
+     JSON.stringify(backup.original)){
+   throw new Error('Backup conflict: original preserved');
+  }
+
+  return saved;
+ }
+
+ localStorage.setItem(key,payload);
+
+ const verified=localStorage.getItem(key);
+
+ if(verified!==payload){
+  throw new Error('Backup verification failed');
+ }
+
+ return JSON.parse(verified);
+}
+
+function prepareSafeFocusedMigration(
+ uid,profileId,snapshot,todayKey
+){
+ if(typeof uid!=='string'||!uid.trim()){
+  throw new Error('Account identity required');
+ }
+
+ const result=migrateFocusedReviewSnapshot(
+  profileId,snapshot,todayKey
+ );
+
+ if(!result.changed){
+  return {
+   changed:false,
+   snapshot:result.snapshot
+  };
+ }
+
+ const saved=persistScopedFocusedBackup(
+  uid,profileId,result.backup
+ );
+
+ if(!saved||
+    saved.uid!==uid||
+    saved.profileId!==profileId||
+    saved.backup?.version!==1||
+    JSON.stringify(saved.backup.original)!==
+    JSON.stringify(result.backup.original)){
+  throw new Error('Verified original backup required');
+ }
+
+ return {
+  changed:true,
+  profileId,
+  snapshot:result.snapshot,
+  summary:result.summary,
+  backupVerified:true
+ };
+}
+
+const FOCUSED_REMOVALS_KEY=
+ 'ilbbangSeq600FocusedRemovalsV1';
+
+function focusedRemovalHistory(){
+ return readMap(FOCUSED_REMOVALS_KEY);
+}
+
+function saveFocusedRemoval(no,reason='passed'){
+ no=Number(no);
+
+ if(!Number.isInteger(no)||no<1||no>600){
+  return false;
+ }
+
+ const history=focusedRemovalHistory();
+ const now=new Date().toISOString();
+ const previous=history[no];
+
+ if(previous&&String(previous.at||'')>now){
+  return false;
+ }
+
+ history[no]={
+  no,
+  at:now,
+  reason
+ };
+
+ writeMap(FOCUSED_REMOVALS_KEY,history);
+ return true;
+}
+
 function reviewSchedule(){return readMap(REVIEW_SCHEDULE_KEY)}
 function dailyReviewData(){return readMap(DAILY_REVIEW_KEY)}
 function todayDailyReview(){const all=dailyReviewData();return all[iso(today)]||{added:[],passed:[]};}
-function todayDailyReviewItems(){const state=todayDailyReview(),all=DATA.flatMap(d=>d.items),marked=readMap('ilbbangSeq600Review');return (state.added||[]).filter(no=>marked[no]&&!(state.passed||[]).includes(no)).map(no=>all.find(x=>x.no===Number(no))).filter(Boolean);}
-function saveTodayDailyReview(state){const all=dailyReviewData();all[iso(today)]={added:[...new Set((state.added||[]).map(Number))],passed:[...new Set((state.passed||[]).map(Number))]};writeMap(DAILY_REVIEW_KEY,all);}
+const DAILY_REVIEW_LIMIT=10;
+
+function saveTodayDailyReview(state){
+ const all=dailyReviewData();
+ all[iso(today)]={
+  ...all[iso(today)],
+  added:[...new Set((state.added||[]).map(Number))],
+  passed:[...new Set((state.passed||[]).map(Number))]
+ };
+ writeMap(DAILY_REVIEW_KEY,all);
+}
+
+function rawDueReviewItems(){
+ const marked=readMap('ilbbangSeq600Review');
+ const schedule=reviewSchedule(),todayKey=iso(today);
+
+ return DATA.flatMap(d=>d.items)
+  .filter(item=>marked[item.no])
+  .filter(item=>
+   !schedule[item.no]||
+   (schedule[item.no].dueDate||todayKey)<=todayKey
+  )
+  .sort((a,b)=>
+   (schedule[a.no]?.dueDate||todayKey)
+    .localeCompare(schedule[b.no]?.dueDate||todayKey)
+   ||a.no-b.no
+  );
+}
+
+function dailyReviewBudget(){
+ const state=todayDailyReview();
+ const completed=new Set((state.passed||[]).map(Number));
+ return {
+  completed,
+  remaining:Math.max(0,DAILY_REVIEW_LIMIT-completed.size)
+ };
+}
+
+const FOCUSED_REVIEW_QUOTA=6;
+const REGULAR_REVIEW_QUOTA=4;
+
+function shuffleReviewItems(items,rng=Math.random){
+ const result=items.slice();
+
+ for(let i=result.length-1;i>0;i--){
+  const j=Math.floor(rng()*(i+1));
+  [result[i],result[j]]=[result[j],result[i]];
+ }
+
+ return result;
+}
+
+function balancedRegularSelection(
+ candidates,
+ limit,
+ excluded=[],
+ rng=Math.random
+){
+ const blocked=new Set(Array.from(excluded,Number));
+ const seen=new Set();
+ const groups=new Map();
+
+ for(const item of candidates){
+  const no=Number(item.no);
+  const day=Number(item.day);
+
+  if(blocked.has(no)||seen.has(no))continue;
+  if(!Number.isInteger(no)||no<1||no>600)continue;
+  if(!Number.isInteger(day)||day<1||day>30)continue;
+
+  seen.add(no);
+
+  if(!groups.has(day))groups.set(day,[]);
+  groups.get(day).push(item);
+ }
+
+ for(const [day,items] of groups){
+  groups.set(day,shuffleReviewItems(items,rng));
+ }
+
+ const selected=[];
+ const max=Math.max(0,Math.floor(Number(limit)||0));
+
+ while(selected.length<max){
+  const available=[...groups.keys()]
+   .filter(day=>groups.get(day).length>0);
+
+  if(!available.length)break;
+
+  const round=shuffleReviewItems(available,rng);
+
+  for(const day of round){
+   if(selected.length>=max)break;
+   selected.push(groups.get(day).shift());
+  }
+ }
+
+ return selected;
+}
+
+function reconcileReviewPlanWithStudyRecords(){
+ const state=todayDailyReview();
+
+ if(!Array.isArray(state.plan)){
+  return false;
+ }
+
+ const candidates=new Map(
+  lessonBasedReviewCandidates().map(x=>[x.id,x])
+ );
+
+ const marked=readMap('ilbbangSeq600Review');
+
+ const completed=new Set(
+  (state.passed||[]).map(Number)
+ );
+
+ const seen=new Set();
+
+ const next=state.plan.filter(entry=>{
+  const no=Number(entry.no);
+
+  if(!Number.isInteger(no)||no<1||no>600){
+   return false;
+  }
+
+  if(completed.has(no)||seen.has(no)){
+   return false;
+  }
+
+  if(entry.kind==='regular'){
+   const candidate=candidates.get(entry.regularId);
+
+   if(!candidate||
+      candidate.offset!==entry.offset){
+    return false;
+   }
+  }else if(entry.kind==='focused'){
+   if(!marked[no])return false;
+  }else{
+   return false;
+  }
+
+  seen.add(no);
+  return true;
+ });
+
+ if(JSON.stringify(next)===JSON.stringify(state.plan)){
+  return false;
+ }
+
+ const daily=dailyReviewData();
+
+ daily[iso(today)]={
+  ...state,
+  plan:next
+ };
+
+ writeMap(DAILY_REVIEW_KEY,daily);
+
+ return true;
+}
+
+function changeRecords(...args){
+ const before=JSON.stringify(readRecords());
+
+ const result=changeRecordsOriginal.apply(this,args);
+
+ function refreshAfterEdit(value){
+  const after=JSON.stringify(readRecords());
+
+  if(before!==after){
+   refreshReviewPlanAfterRecordEdit();
+   render();
+  }
+
+  return value;
+ }
+
+ if(result&&typeof result.then==='function'){
+  return result.then(refreshAfterEdit);
+ }
+
+ return refreshAfterEdit(result);
+}
+
+function refreshReviewPlanAfterRecordEdit(){
+ const daily=dailyReviewData();
+ const key=iso(today);
+ const state=daily[key]||{added:[],passed:[]};
+
+ const previous=Array.isArray(state.plan)
+  ?state.plan:[];
+
+ const completed=new Set(
+  (state.passed||[]).map(Number)
+ );
+
+ const focusedCompleted=new Set(
+  (state.focusedCompleted||[]).map(Number)
+ );
+
+ for(const entry of previous){
+  if(entry.kind==='focused'&&
+     completed.has(Number(entry.no))){
+   focusedCompleted.add(Number(entry.no));
+  }
+ }
+
+ const marked=readMap('ilbbangSeq600Review');
+
+ const candidates=new Map(
+  lessonBasedReviewCandidates().map(x=>[x.id,x])
+ );
+
+ const seen=new Set(completed);
+ const usedLessons=new Set();
+
+ const limit=Math.max(
+  0,DAILY_REVIEW_LIMIT-completed.size
+ );
+
+ const focusedLimit=Math.max(
+  0,FOCUSED_REVIEW_QUOTA-focusedCompleted.size
+ );
+
+ const plan=[];
+ let focusedCount=0;
+
+ for(const entry of previous){
+  if(plan.length>=limit)break;
+
+  const no=Number(entry.no);
+
+  if(seen.has(no)||
+     !Number.isInteger(no)||no<1||no>600){
+   continue;
+  }
+
+  if(entry.kind==='focused'){
+   if(!marked[no]||
+      focusedCount>=focusedLimit)continue;
+
+   focusedCount++;
+  }else if(entry.kind==='regular'){
+   const candidate=candidates.get(entry.regularId);
+
+   if(!candidate||
+      candidate.offset!==entry.offset||
+      usedLessons.has(candidate.day)){
+    continue;
+   }
+
+   usedLessons.add(candidate.day);
+  }else{
+   continue;
+  }
+
+  seen.add(no);
+  plan.push(entry);
+ }
+
+ for(const item of rawDueReviewItems()){
+  if(plan.length>=limit||
+     focusedCount>=focusedLimit)break;
+
+  const no=Number(item.no);
+
+  if(seen.has(no)||!marked[no])continue;
+
+  seen.add(no);
+  focusedCount++;
+
+  plan.push({
+   no,mode:'scheduled',kind:'focused'
+  });
+ }
+
+ const available=[...candidates.values()]
+  .filter(x=>!seen.has(Number(x.no))&&
+             !usedLessons.has(x.day));
+
+ const selected=balancedRegularSelection(
+  available,
+  Math.min(
+   limit-plan.length,
+   new Set(available.map(x=>x.day)).size
+  ),
+  seen
+ );
+
+ for(const item of selected){
+  if(plan.length>=limit)break;
+
+  plan.push({
+   no:Number(item.no),
+   mode:'scheduled',
+   kind:'regular',
+   regularId:item.id,
+   offset:item.offset
+  });
+ }
+
+ daily[key]={
+  ...state,
+  focusedCompleted:[...focusedCompleted],
+  plan
+ };
+
+ writeMap(DAILY_REVIEW_KEY,daily);
+
+ return plan;
+}
+
+function dailyReviewPlan(){
+ reconcileReviewPlanWithStudyRecords();
+ const state=todayDailyReview();
+
+ if(Array.isArray(state.plan))return state.plan;
+
+ const budget=dailyReviewBudget();
+ const marked=readMap('ilbbangSeq600Review');
+ const all=DATA.flatMap(d=>d.items);
+ const seen=new Set(budget.completed);
+ const plan=[];
+
+ function add(no,mode,kind,candidate=null){
+  no=Number(no);
+
+  if(seen.has(no)||plan.length>=budget.remaining)return;
+  if(!all.some(x=>Number(x.no)===no))return;
+  if(kind==='focused'&&!marked[no])return;
+
+  seen.add(no);
+
+  const entry={no,mode,kind};
+
+  if(candidate){
+   entry.regularId=candidate.id;
+   entry.offset=candidate.offset;
+  }
+
+  plan.push(entry);
+ }
+
+ const focused=rawDueReviewItems()
+  .filter(x=>marked[x.no]&&!seen.has(Number(x.no)));
+
+ const regular=lessonBasedReviewCandidates();
+
+ const focusedDone=new Set(
+  (state.focusedCompleted||[]).map(Number)
+ );
+ const focusedLimit=Math.min(
+  Math.max(0,FOCUSED_REVIEW_QUOTA-focusedDone.size),
+  budget.remaining
+ );
+
+ for(const item of focused){
+  if(plan.length>=focusedLimit)break;
+  add(item.no,'scheduled','focused');
+ }
+
+ const regularLimit=Math.max(
+  0,budget.remaining-plan.length
+ );
+
+ const selected=balancedRegularSelection(
+  regular,
+  Math.min(
+   regularLimit,
+   new Set(
+    regular.filter(x=>!seen.has(Number(x.no)))
+     .map(x=>x.day)
+   ).size
+  ),
+  seen
+ );
+
+ for(const item of selected){
+  add(item.no,'scheduled','regular',item);
+ }
+
+ if(plan.length){
+  const daily=dailyReviewData();
+  daily[iso(today)]={...state,plan};
+  writeMap(DAILY_REVIEW_KEY,daily);
+ }
+
+ return plan;
+}
+
+function plannedReviewItems(mode){
+ const budget=dailyReviewBudget();
+ const marked=readMap('ilbbangSeq600Review');
+ const all=DATA.flatMap(d=>d.items);
+
+ const candidates=new Map(
+  lessonBasedReviewCandidates().map(x=>[x.id,x])
+ );
+
+ const pending=dailyReviewPlan()
+  .filter(x=>!budget.completed.has(Number(x.no)))
+  .filter(x=>{
+   if(x.kind==='regular'){
+    const candidate=candidates.get(x.regularId);
+    return candidate&&candidate.offset===x.offset;
+   }
+   return !!marked[x.no];
+  })
+  .slice(0,budget.remaining);
+
+ return pending
+  .filter(x=>x.mode===mode)
+  .map(x=>all.find(item=>Number(item.no)===Number(x.no)))
+  .filter(Boolean);
+}
+
 function dueReviewItems(){
- const marked=readMap('ilbbangSeq600Review'),schedule=reviewSchedule(),todayKey=iso(today);
- return DATA.flatMap(d=>d.items).filter(item=>marked[item.no]).filter(item=>{
-  if(!schedule[item.no])return true;
-  return (schedule[item.no].dueDate||todayKey)<=todayKey;
- }).sort((a,b)=>((schedule[a.no]?.dueDate||todayKey).localeCompare(schedule[b.no]?.dueDate||todayKey))||a.no-b.no);
+ return plannedReviewItems('scheduled');
+}
+
+function todayDailyReviewItems(){
+ return plannedReviewItems('daily');
 }
 function ensureReviewSchedules(){
  const marked=readMap('ilbbangSeq600Review'),schedule=reviewSchedule();let changed=false;
@@ -528,7 +1932,7 @@ function autoAddFailedSpeakingToReview(no){
  writeMap(REVIEW_SCHEDULE_KEY,schedule);
  const all=dailyReviewData(),state=all[iso(today)]||{added:[],passed:[]};
  state.added=[...new Set([...(state.added||[]).map(Number),Number(no)])];
- state.passed=(state.passed||[]).filter(x=>Number(x)!==Number(no));
+ state.passed=state.passed||[];
  all[iso(today)]=state;writeMap(DAILY_REVIEW_KEY,all);
 }
 function normalizeWords(value){return String(value||'').toLowerCase().replace(/[^a-z0-9']/g,' ').replace(/\s+/g,' ').trim().split(' ').filter(Boolean)}
@@ -550,20 +1954,148 @@ function updateRecordResult(no,html){
  const el=document.getElementById('record-'+no);
  if(el){el.className='record-result show';el.innerHTML=html+(recordingResults[no].audioUrl?`<audio controls class=\"record-audio\" src=\"${recordingResults[no].audioUrl}\"></audio>`:'');}
 }
+function uniqueSpeakingScoreEntries(saved){
+ const seen=new Set();
+
+ return Object.entries(saved).filter(([key,value])=>{
+  if(!value||!Number.isFinite(value.percent)){
+   return true;
+  }
+
+  const no=String(key).split('|').pop();
+
+  const identity=value.attemptId
+   ?no+'|id|'+value.attemptId
+   :JSON.stringify([
+     no,value.at||'',value.percent,
+     value.scoreOrder||0,value.transcript||''
+    ]);
+
+  if(seen.has(identity))return false;
+
+  seen.add(identity);
+  return true;
+ });
+}
+
+function archiveSpeakingScoreAttempt(saved,key,no){
+ const value=saved[key];
+
+ if(!value||!Number.isFinite(value.percent)||
+    value.source==='recognition-error'||
+    value.source==='review-completion'){
+  return;
+ }
+
+ const token=value.attemptId||encodeURIComponent(
+  JSON.stringify([
+   key,value.at||'',value.percent,
+   value.scoreOrder||0,value.transcript||''
+  ])
+ );
+
+ const archiveKey='attempt|'+token+'|'+Number(no);
+
+ if(!saved[archiveKey]){
+  saved[archiveKey]={
+   ...value,
+   attemptId:value.attemptId||null,
+   passed:false,
+   archivedAttempt:true
+  };
+ }
+}
+
+function newSpeakingAttemptId(){
+ return globalThis.crypto?.randomUUID
+  ?globalThis.crypto.randomUUID()
+  :Date.now().toString(36)+'-'+
+   Math.random().toString(36).slice(2);
+}
+
 async function finishSpeakingAttempt(){
  if(!recorderEnded||!recognitionEnded||finalizingRecording)return;
  const no=activeNo,item=activeSentence,spoken=activeTranscript;
  if(no===null||!item)return;
  finalizingRecording=true;
  const percent=speakingMatch(item.en,spoken);
- const passes=!!spoken&&percent>=50;
+ const hasActualScore=
+  !!String(spoken||'').trim()&&
+  !activeRecognitionError&&
+  Number.isFinite(percent);
+
+ const passes=hasActualScore&&percent>=50;
  const saved=speakingPasses(),k=speakingKey(no),attemptMap=speakingAttempts();
- saved[k]={passed:true,matched:passes,percent,transcript:spoken,at:new Date().toISOString()};
- delete attemptMap[k];
- if(!passes)autoAddFailedSpeakingToReview(no);
+ const previous=uniqueSpeakingScoreEntries(saved)
+ .filter(([id,v]) =>
+  id.endsWith('|'+no)&&
+   v&&Number.isFinite(v.percent)&&
+   v.source!=='recognition-error'&&
+   v.source!=='review-completion'&&
+   v.transcript!=='복습 정답 확인'&&
+   v.transcript!=='복습 말하기 통과')
+ .map(([id,v])=>v)
+ .sort((a,b)=>{
+  const time=String(b.at||'').localeCompare(String(a.at||''));
+  return time||
+   (Number(b.scoreOrder)||0)-(Number(a.scoreOrder)||0);
+ });
+
+let failStreak=0;
+
+if(hasActualScore&&!passes){
+ failStreak=1;
+ for(const v of previous){
+  if(v.percent>=50)break;
+  if(Number.isInteger(v.failStreak)){
+   failStreak+=Math.max(1,v.failStreak);
+   break;
+  }
+  failStreak++;
+  if(failStreak>=3)break;
+ }
+ failStreak=Math.min(3,failStreak);
+}
+
+if(hasActualScore){
+ archiveSpeakingScoreAttempt(saved,k,no);
+ saved[k]={
+  passed:true,
+  matched:passes,
+  percent,
+  transcript:spoken,
+  at:new Date().toISOString(),
+  failStreak,
+  scoreOrder:1+Object.values(saved).reduce(
+   (max,v)=>Math.max(max,Number(v?.scoreOrder)||0),0
+  ),
+  attemptId:newSpeakingAttemptId(),source:'study'
+ };
+}else{
+ const existing=saved[k];
+
+ if(existing&&Number.isFinite(existing.percent)){
+  saved[k]={...existing,passed:true};
+ }else{
+  saved[k]={
+   passed:true,
+   matched:false,
+   percent:null,
+   transcript:'',
+   at:new Date().toISOString(),
+   source:'recognition-error'
+  };
+ }
+}
+
+delete attemptMap[k];
+
+const addedToReview=hasActualScore&&!passes&&failStreak>=3;
+
+if(addedToReview)autoAddFailedSpeakingToReview(no);
  writeMap(SPEAKING_PASS_KEY,saved);writeMap(SPEAKING_ATTEMPT_KEY,attemptMap);
  const transcript=spoken?`<br><b>인식 결과:</b> “${escapeHtml(spoken)}”`:'<br>인식된 음성이 없어요.';
- let result=`<b>✅ 녹음 완료 · 일치율 ${percent}%</b>${transcript}<br>다음 문장으로 넘어갈 수 있어요.${passes?'':'<br>📚 복습 목록에 자동 추가했어요.'}`;
+ let result=`<b>✅ 녹음 완료 · 일치율 ${percent}%</b>${transcript}<br>다음 문장으로 넘어갈 수 있어요.${passes?'':addedToReview?'<br>📚 집중 복습에 추가했어요.':'<br>연속 실패 '+failStreak+'/3회'}`;
  const mime=activeRecorder?.mimeType||activeChunks[0]?.type||'audio/webm';
  const blob=new Blob(activeChunks,{type:mime});
  recordingResults[no]=recordingResults[no]||{};
@@ -725,7 +2257,7 @@ window.onIlbbangNativeVoiceResult=async function(result){
   const expected=normalizeSpokenSentence(item.en),actual=normalizeSpokenSentence(transcript);
   const percent=speakingMatch(item.en,transcript);
   if(actual&&percent>=50)handleReviewSuccess(item,pending.reviewMode,percent);
-  else handleReviewFailure(item,pending.reviewMode,`아직 일치율이 부족해요 (${percent}%). 인식된 문장: “${transcript}”`);
+  else handleReviewFailure(item,pending.reviewMode,`아직 일치율이 부족해요 (${percent}%). 인식된 문장: “${transcript}”`,percent);
  }
 };
 
@@ -936,26 +2468,116 @@ function renderReviewGate(items,mode='scheduled'){
 }
 
 function normalizeSpokenSentence(value){return String(value||'').toLowerCase().replace(/[’‘]/g,"'").replace(/[^a-z0-9']/g,' ').replace(/\s+/g,' ').trim();}
+function saveReviewFailureStreak(no,percent){
+ if(!Number.isFinite(percent))return;
+
+ const saved=speakingPasses();
+ const previous=uniqueSpeakingScoreEntries(saved)
+  .filter(([id,v])=>id.endsWith('|'+no)&&
+   v&&Number.isFinite(v.percent)&&
+   v.source!=='recognition-error'&&
+   v.source!=='review-completion'&&
+   v.transcript!=='복습 정답 확인'&&
+   v.transcript!=='복습 말하기 통과')
+  .map(([id,v])=>v)
+  .sort((a,b)=>{
+  const time=String(b.at||'').localeCompare(String(a.at||''));
+  return time||
+   (Number(b.scoreOrder)||0)-(Number(a.scoreOrder)||0);
+ });
+
+ let failStreak=0;
+
+ if(percent<50){
+  failStreak=1;
+  for(const v of previous){
+   if(v.percent>=50)break;
+   if(Number.isInteger(v.failStreak)){
+    failStreak+=Math.max(1,v.failStreak);
+    break;
+   }
+   failStreak++;
+   if(failStreak>=3)break;
+  }
+  failStreak=Math.min(3,failStreak);
+ }
+
+ const k='review|'+iso(today)+'|'+no;
+
+ archiveSpeakingScoreAttempt(saved,k,no);
+ saved[k]={
+  passed:false,
+  matched:percent>=50,
+  percent,
+  at:new Date().toISOString(),
+  failStreak,
+  scoreOrder:1+Object.values(saved).reduce(
+  (max,v)=>Math.max(max,Number(v?.scoreOrder)||0),0
+ ),attemptId:newSpeakingAttemptId(),source:'review'
+ };
+
+ writeMap(SPEAKING_PASS_KEY,saved);
+
+ if(failStreak>=3){
+  autoAddFailedSpeakingToReview(no);
+ }
+}
 function handleReviewSuccess(item,mode,percent){
+ saveReviewFailureStreak(item.no,percent);
  reviewListening=false;reviewRecognition=null;
- reviewMatched[item.no]=true;
+ reviewMatched[item.no]=Math.max(
+   Number(reviewMatched[item.no])||0,
+   percent
+  );
  reviewAttemptCounts[item.no]=(reviewAttemptCounts[item.no]||0)+1;
- if(reviewAttemptCounts[item.no]>=2){completeReviewItem(item,mode,false,percent);return;}
+ if(reviewAttemptCounts[item.no]>=2){
+   completeReviewItem(
+    item,mode,false,reviewMatched[item.no]
+   );
+   return;
+  }
  renderReviewGate(mode==='daily'?todayDailyReviewItems():dueReviewItems(),mode);
  $('reviewFeedback').textContent='✨ 정답이에요! (1/2회) 한 번 더 녹음해 주세요.';
 }
-function handleReviewFailure(item,mode,message){
+function handleReviewFailure(item,mode,message,percent=null){
+ if(!Number.isFinite(percent)){
+  reviewListening=false;
+  reviewRecognition=null;
+
+  const remaining=mode==='daily'
+   ?todayDailyReviewItems():dueReviewItems();
+
+  if(remaining.length){
+   renderReviewGate(remaining,mode);
+  }else{
+   render();
+  }
+
+  $('reviewFeedback').textContent=
+   message+' 녹음 횟수에 포함하지 않았어요. 다시 시도해 주세요.';
+
+  return;
+ }
+ saveReviewFailureStreak(item.no,percent);
  reviewListening=false;reviewRecognition=null;
  reviewAttemptCounts[item.no]=(reviewAttemptCounts[item.no]||0)+1;
  const attempts=reviewAttemptCounts[item.no];
- if(mode==='scheduled'){
+ if(mode==='scheduled'&&!isRegularReviewItem(item.no)){
   const schedule=reviewSchedule(),entry=schedule[item.no]||{stage:0,dueDate:iso(today),addedAt:iso(today),attempts:0};
   entry.attempts=(entry.attempts||0)+1;
   if(!entry.dueDate||entry.dueDate>iso(today))entry.dueDate=iso(today);
   schedule[item.no]=entry;writeMap(REVIEW_SCHEDULE_KEY,schedule);
  }
  if(attempts>=2){
-  if(reviewMatched[item.no]){completeReviewItem(item,mode,false,50);return;}
+  if(
+    Number.isFinite(reviewMatched[item.no])&&
+    reviewMatched[item.no]>=50
+   ){
+    completeReviewItem(
+     item,mode,false,reviewMatched[item.no]
+    );
+    return;
+   }
   reviewFallbackNo=item.no;reviewFallbackMode=mode;
   const remaining=mode==='daily'?todayDailyReviewItems():dueReviewItems();
   renderReviewGate(remaining,mode);
@@ -966,28 +2588,162 @@ function handleReviewFailure(item,mode,message){
   $('reviewFeedback').textContent=`${message} (${attempts}/2회) 한 번 더 해 볼까요?`;
  }
 }
-function completeReviewItem(item,mode,usedAnswer=false,matchPercent=100){
+function isRegularReviewItem(no){
+ const state=todayDailyReview();
+
+ return Array.isArray(state.plan)&&
+  state.plan.some(x=>
+   Number(x.no)===Number(no)&&
+   x.kind==='regular'
+  );
+}
+
+function completeRegularReviewItem(
+ item,usedAnswer=false,matchPercent=null
+){
+ const saved=saveRegularReviewResult(
+  item.no,
+  usedAnswer?null:matchPercent,
+  usedAnswer
+ );
+
+ if(!saved){
+  reviewListening=false;
+  reviewRecognition=null;
+  reviewCurrentNo=null;
+  reviewFallbackNo=null;
+  reviewFallbackMode=null;
+  render();
+  return;
+ }
+
+ const state=todayDailyReview();
+
+ state.passed=[...new Set([
+  ...(state.passed||[]).map(Number),
+  Number(item.no)
+ ])];
+
+ saveTodayDailyReview(state);
+
+ reviewListening=false;
+ reviewRecognition=null;
+ reviewAttemptCounts[item.no]=0;
+ delete reviewMatched[item.no];
+ reviewFallbackNo=null;
+ reviewFallbackMode=null;
+ reviewCurrentNo=null;
+ reviewPassedInSession++;
+
+ $('reviewFeedback').textContent=usedAnswer
+  ?'정답을 확인했어요. 다음 복습일에 다시 만나요.'
+  :'일반 복습 결과를 저장했어요.';
+
+ setTimeout(()=>render(),900);
+}
+
+function completeReviewItem(item,mode,usedAnswer=false,matchPercent=null){
+ if(isRegularReviewItem(item.no)){
+  completeRegularReviewItem(item,usedAnswer,matchPercent);
+  return;
+ }
+
+ if(!usedAnswer&&Number.isFinite(matchPercent)&&matchPercent>=50){
+  try{
+   if(!saveFocusedRemoval(item.no,'passed')){
+    throw new Error('Removal history rejected');
+   }
+  }catch(error){
+   console.error('Focused removal save failed',error);
+   reviewListening=false;
+   reviewRecognition=null;
+   reviewAttemptCounts[item.no]=0;
+   delete reviewMatched[item.no];
+   reviewFallbackNo=null;
+   reviewFallbackMode=null;
+   render();
+   const feedback=$('reviewFeedback');
+   if(feedback){
+    feedback.textContent=
+     '저장하지 못했어요. 다시 시도해 주세요.';
+   }
+   return;
+  }
+ }
+
+ const dailyState=todayDailyReview();
+
+ dailyState.focusedCompleted=[
+  ...new Set([
+   ...(dailyState.focusedCompleted||[]).map(Number),
+   Number(item.no)
+  ])
+ ];
+
+ dailyState.passed=[...new Set([
+  ...(dailyState.passed||[]).map(Number),
+  Number(item.no)
+ ])];
+ saveTodayDailyReview(dailyState);
  reviewListening=false;reviewRecognition=null;
  reviewAttemptCounts[item.no]=0;delete reviewMatched[item.no];reviewFallbackNo=null;reviewFallbackMode=null;
  // 오늘 학습 문장을 복습에서 마무리하면 말하기 통과 조건도 함께 충족합니다.
  if(DATA[currentDay()-1]?.items.some(x=>x.no===item.no)){
   const passed=speakingPasses(),k=speakingKey(item.no);
-  passed[k]={passed:true,percent:matchPercent,transcript:usedAnswer?'복습 정답 확인':'복습 말하기 통과',at:new Date().toISOString()};
+  const previousActualScore=passed[k];
+
+ if(previousActualScore&&
+    Number.isFinite(previousActualScore.percent)&&
+    previousActualScore.source!=='review-completion'&&
+    previousActualScore.source!=='recognition-error'&&
+    previousActualScore.transcript!=='복습 정답 확인'&&
+    previousActualScore.transcript!=='복습 말하기 통과'){
+  passed[k]={
+   ...previousActualScore,
+   passed:true
+  };
+ }else{
+  passed[k]={
+   passed:true,
+   source:'review-completion',
+   percent:null,
+   transcript:usedAnswer
+    ?'복습 정답 확인'
+    :'복습 말하기 통과',
+   at:new Date().toISOString()
+  };
+ }
   writeMap(SPEAKING_PASS_KEY,passed);
   const attempts=speakingAttempts();delete attempts[k];writeMap(SPEAKING_ATTEMPT_KEY,attempts);
  }
- if(mode==='daily'){
-  const state=todayDailyReview();state.passed=state.passed||[];if(!state.passed.includes(item.no))state.passed.push(item.no);saveTodayDailyReview(state);
-  reviewPassedInSession++;reviewCurrentNo=null;
-  $('reviewFeedback').textContent=usedAnswer?'영어 정답을 확인했어요. 다음 복습으로 넘어갈게요.':'✨ 정답이에요! 오늘 추가한 복습을 통과했어요.';
- }else{
-  const marked=readMap('ilbbangSeq600Review'),schedule=reviewSchedule(),entry=schedule[item.no]||{stage:0,dueDate:iso(today),addedAt:iso(today),attempts:0};
+ {
+ const marked=readMap('ilbbangSeq600Review'),schedule=reviewSchedule(),entry=schedule[item.no]||{stage:0,dueDate:iso(today),addedAt:iso(today),attempts:0};
   entry.attempts=(entry.attempts||0)+1;
   if(usedAnswer){entry.dueDate=addDaysISO(iso(today),1);schedule[item.no]=entry;writeMap(REVIEW_SCHEDULE_KEY,schedule);reviewPassedInSession++;reviewCurrentNo=null;$('reviewFeedback').textContent='정답을 확인했어요. 내일 다시 복습해요.';}
   else {
-  const nextStage=Number(entry.stage||0)+1;
-  if(nextStage>=REVIEW_INTERVALS.length){delete marked[item.no];delete schedule[item.no];writeMap('ilbbangSeq600Review',marked);writeMap(REVIEW_SCHEDULE_KEY,schedule);reviewPassedInSession++;reviewCurrentNo=null;$('reviewFeedback').textContent=usedAnswer?'영어 정답을 확인하고 복습을 마쳤어요.':'🎉 완벽해요! 30일 복습까지 통과했어요. 이 문장은 복습을 졸업했어요.';}
-  else{entry.stage=nextStage;entry.dueDate=addDaysISO(iso(today),REVIEW_INTERVALS[nextStage]);schedule[item.no]=entry;writeMap(REVIEW_SCHEDULE_KEY,schedule);reviewPassedInSession++;reviewCurrentNo=null;$('reviewFeedback').textContent=usedAnswer?'영어 정답을 확인했어요. 다음 복습 일정이 저장됐어요.':'✨ 정답이에요! 다음 복습 일정이 저장됐어요.';}
+  if(Number.isFinite(matchPercent)&&matchPercent>=50){
+    delete marked[item.no];
+    delete schedule[item.no];
+
+    writeMap('ilbbangSeq600Review',marked);
+    writeMap(REVIEW_SCHEDULE_KEY,schedule);
+
+    reviewPassedInSession++;
+    reviewCurrentNo=null;
+
+    $('reviewFeedback').textContent=
+     '집중 복습을 통과했어요! 집중 복습 목록에서 제외했어요.';
+   }else{
+    entry.dueDate=addDaysISO(iso(today),1);
+    schedule[item.no]=entry;
+    writeMap(REVIEW_SCHEDULE_KEY,schedule);
+
+    reviewPassedInSession++;
+    reviewCurrentNo=null;
+
+    $('reviewFeedback').textContent=
+     '내일 다시 집중 복습해요.';
+   }
  }
  }
  const remaining=mode==='daily'?todayDailyReviewItems():dueReviewItems();
@@ -1034,7 +2790,7 @@ function startReviewSpeaking(){
   const expected=normalizeSpokenSentence(item.en),actual=normalizeSpokenSentence(spoken);
   const percent=speakingMatch(item.en,spoken);
   if(actual&&percent>=50){handleReviewSuccess(item,mode,percent);}
-  else{handleReviewFailure(item,mode,spoken?`아직 일치율이 부족해요 (${percent}%). 인식된 문장: “${spoken}”`:'잘 들리지 않았어요.');}
+  else{handleReviewFailure(item,mode,spoken?`아직 일치율이 부족해요 (${percent}%). 인식된 문장: “${spoken}”`:'잘 들리지 않았어요.',spoken?percent:null);}
  };
  recognition.onerror=event=>{
   if(attemptResolved)return;attemptResolved=true;
@@ -1053,7 +2809,7 @@ $('reviewRevealBtn').onclick=()=>{
  const due=mode==='daily'?todayDailyReviewItems():dueReviewItems();
  const item=due.find(x=>x.no===reviewFallbackNo);
  if(!item){reviewFallbackNo=null;reviewFallbackMode=null;render();return;}
- completeReviewItem(item,mode,true);
+ completeReviewItem(item,mode,true,null);
 };
 
 function escapeHtml(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
@@ -1089,7 +2845,7 @@ $('sentenceList').addEventListener('change',e=>{
 });
 
 // 백업/복원: 이 앱의 학습 관련 데이터만 다루며 다른 사이트의 저장 데이터는 건드리지 않습니다.
-const BACKUP_KEYS=[RECORD_EDITS_KEY,'ilbbangSeq600Records','ilbbangSeq600Start','ilbbangSeq600Checked','ilbbangSeq600Review',REVIEW_SCHEDULE_KEY,DAILY_REVIEW_KEY,REVIEW_RESET_KEY,'ilbbangSeqVoiceRate',REWARD_KEY,REDEEM_KEY,REWARD_SHOP_KEY,KEKE_PROGRESS_KEY,SPEAKING_PASS_KEY,SPEAKING_ATTEMPT_KEY];
+const BACKUP_KEYS = [RECORD_EDITS_KEY,'ilbbangSeq600Records','ilbbangSeq600Start','ilbbangSeq600Checked','ilbbangSeq600Review',REVIEW_SCHEDULE_KEY,DAILY_REVIEW_KEY,REVIEW_RESET_KEY,'ilbbangSeqVoiceRate',REWARD_KEY,REDEEM_KEY,REWARD_SHOP_KEY,KEKE_PROGRESS_KEY,SPEAKING_PASS_KEY,SPEAKING_ATTEMPT_KEY,REGULAR_REVIEW_KEY, FOCUSED_MIGRATION_STATE_KEY, FOCUSED_REMOVALS_KEY];
 function collectBackup(){const data={};BACKUP_KEYS.forEach(k=>{const v=localStorage.getItem(k);if(v!==null)data[k]=v;});return {app:'ilbbangSeq600',version:1,createdAt:new Date().toISOString(),profileId:$('profileSelect')?.value||'',data};}
 window.onNativeBackupStatus = message => {$('backupStatus').textContent=message;};
 $('exportBackup').onclick=()=>{
@@ -1104,7 +2860,7 @@ function pageConfirm(message){return new Promise(resolve=>{const overlay=documen
 async function restoreBackupText(text){
  try{const obj=JSON.parse(text);if(obj.app!=='ilbbangSeq600'||!obj.data||typeof obj.data!=='object')throw new Error('일빵빵 백업 파일이 아닙니다.');
  if(obj.profileId && $('profileSelect')?.value && obj.profileId!==$('profileSelect').value)throw new Error('다른 프로필의 백업입니다. 해당 프로필을 먼저 선택하세요.');
-  const valid=['ilbbangSeq600Records','ilbbangSeq600Checked','ilbbangSeq600Review',REVIEW_SCHEDULE_KEY,DAILY_REVIEW_KEY,REWARD_KEY,REDEEM_KEY,REWARD_SHOP_KEY,KEKE_PROGRESS_KEY,SPEAKING_PASS_KEY,SPEAKING_ATTEMPT_KEY];
+  const valid=['ilbbangSeq600Records','ilbbangSeq600Checked','ilbbangSeq600Review',REVIEW_SCHEDULE_KEY,DAILY_REVIEW_KEY,REWARD_KEY,REDEEM_KEY,REWARD_SHOP_KEY,KEKE_PROGRESS_KEY,SPEAKING_PASS_KEY,SPEAKING_ATTEMPT_KEY,REGULAR_REVIEW_KEY];
   for(const k of valid){if(obj.data[k]!==undefined){const parsed=JSON.parse(obj.data[k]);if(!parsed||typeof parsed!=='object')throw new Error('백업 데이터 형식이 올바르지 않습니다.');}}
   if(obj.data.ilbbangSeq600Start!==undefined&&!/^\d{4}-\d{2}-\d{2}$/.test(obj.data.ilbbangSeq600Start))throw new Error('학습 시작일 데이터가 올바르지 않습니다.');
   if(obj.data.ilbbangSeqVoiceRate!==undefined&&(!Number.isFinite(Number(obj.data.ilbbangSeqVoiceRate))||Number(obj.data.ilbbangSeqVoiceRate)<0.5||Number(obj.data.ilbbangSeqVoiceRate)>2))throw new Error('음성 속도 데이터가 올바르지 않습니다.');
@@ -1187,9 +2943,9 @@ $('sentenceList').addEventListener('click',e=>{
  if(speakBtn){const no=Number(speakBtn.getAttribute('data-speak'));const item=DATA.flatMap(d=>d.items).find(x=>x.no===no);if(item)speakEnglish(item.en);return;}
  const btn=e.target.closest('[data-review]');if(!btn)return;
  const no=Number(btn.getAttribute('data-review'));let m=readMap('ilbbangSeq600Review'),schedule=reviewSchedule(),daily=dailyReviewData(),todayState=daily[iso(today)]||{added:[],passed:[]};
- if(m[no]){delete m[no];delete schedule[no];todayState.added=(todayState.added||[]).filter(x=>Number(x)!==no);todayState.passed=(todayState.passed||[]).filter(x=>Number(x)!==no);}
+ if(m[no]){delete m[no];delete schedule[no];todayState.added=(todayState.added||[]).filter(x=>Number(x)!==no);todayState.passed=todayState.passed||[];}
  else{m[no]=true;if(!schedule[no])schedule[no]={stage:0,dueDate:addDaysISO(iso(today),1),addedAt:iso(today),addedAtTime:new Date().toISOString(),attempts:0};todayState.added=todayState.added||[];if(!todayState.added.includes(no))todayState.added.push(no);}
- daily[iso(today)]={added:[...new Set((todayState.added||[]).map(Number))],passed:[...new Set((todayState.passed||[]).map(Number))]};writeMap(DAILY_REVIEW_KEY,daily);
+ daily[iso(today)]={...todayState,added:[...new Set((todayState.added||[]).map(Number))],passed:[...new Set((todayState.passed||[]).map(Number))]};writeMap(DAILY_REVIEW_KEY,daily);
  writeMap('ilbbangSeq600Review',m);writeMap(REVIEW_SCHEDULE_KEY,schedule);render();
 });
 window.ilbbangRenderAfterCloudSync = render;
@@ -1306,7 +3062,7 @@ const CLOUD_KEYS = [RECORD_EDITS_KEY,
   'ilbbangSeq600Review', REVIEW_SCHEDULE_KEY, DAILY_REVIEW_KEY, REVIEW_RESET_KEY, 'ilbbangSeqVoiceRate',
   'ilbbangSeq600StarAwards', 'ilbbangSeq600RewardRequests', 'ilbbangRewardShopData', 'ilbbangKekeGrowthDays', 'ilbbangMinseoFootballChoice',
   SPEAKING_PASS_KEY, SPEAKING_ATTEMPT_KEY
-];
+,REGULAR_REVIEW_KEY, FOCUSED_MIGRATION_STATE_KEY, FOCUSED_REMOVALS_KEY];
 let syncReady = false;
 let suppressSync = false;
 let saveTimer = null;
@@ -1608,7 +3364,426 @@ function mergeMapStrings(cloudValue, localValue) {
   const cloud = parseObject(cloudValue), local = parseObject(localValue);
   return JSON.stringify({ ...cloud, ...local });
 }
-function mergeSnapshots(cloudData, localData) {
+function mergeRegularReviewHistory(cloudValue,localValue){
+ const cloud=parseObject(cloudValue);
+ const local=parseObject(localValue);
+ const merged={};
+
+ for(const id of new Set([
+  ...Object.keys(cloud),
+  ...Object.keys(local)
+ ])){
+  const a=cloud[id]||{};
+  const b=local[id]||{};
+
+  const latest=String(a.updatedAt||'')>
+   String(b.updatedAt||'')?a:b;
+
+  const byEvent=new Map();
+
+  for(const result of [
+   ...(Array.isArray(a.results)?a.results:[]),
+   ...(Array.isArray(b.results)?b.results:[])
+  ]){
+   if(!result||typeof result.date!=='string')continue;
+
+   const key=JSON.stringify([
+    result.date,
+    result.offset,
+    result.at||'',
+    result.percent,
+    !!result.usedAnswer,
+    result.passed===true
+   ]);
+
+   byEvent.set(key,result);
+  }
+
+  const results=[...byEvent.values()].sort((x,y)=>
+   String(x.date).localeCompare(String(y.date))||
+   String(x.at||'').localeCompare(String(y.at||''))||
+   JSON.stringify(x).localeCompare(JSON.stringify(y))
+  );
+
+  const completedOffsets=[...new Set(
+   results.filter(r=>
+    r.passed===true&&
+    !r.usedAnswer&&
+    Number.isFinite(r.percent)&&
+    r.percent>=50&&
+    Number.isFinite(r.offset)
+   ).map(r=>r.offset)
+  )].sort((x,y)=>x-y);
+
+  const graduation=regularGraduationStatus(results);
+
+  merged[id]={
+   ...a,
+   ...b,
+   ...latest,
+   results,
+   completedOffsets,
+   highScoreStreak:graduation.streak,
+   graduated:graduation.graduated,
+   graduatedDate:graduation.graduatedDate,
+   graduationReason:graduation.graduated
+    ?'three-consecutive-high-scores':null
+  };
+ }
+
+ return JSON.stringify(merged);
+}
+
+function mergeFocusedRemovalHistory(cloudValue,localValue){
+ const merged={};
+
+ for(const source of [
+  parseObject(cloudValue),
+  parseObject(localValue)
+ ]){
+  for(const [key,value] of Object.entries(source)){
+   const no=Number(key);
+
+   if(!Number.isInteger(no)||no<1||no>600)continue;
+   if(!value||Number(value.no)!==no)continue;
+
+   const time=Date.parse(value.at);
+
+   if(!Number.isFinite(time))continue;
+
+   const previous=merged[no];
+   const previousTime=previous
+    ?Date.parse(previous.at):-Infinity;
+
+   if(time>previousTime||
+      (time===previousTime&&
+       JSON.stringify(value)>JSON.stringify(previous))){
+    merged[no]={...value,no};
+   }
+  }
+ }
+
+ return JSON.stringify(merged);
+}
+
+function applyFocusedRemovalHistory(snapshot){
+ const next={...snapshot};
+
+ const removals=parseObject(
+  next[FOCUSED_REMOVALS_KEY]
+ );
+
+ const marked=parseObject(
+  next['ilbbangSeq600Review']
+ );
+
+ const schedule=parseObject(
+  next[REVIEW_SCHEDULE_KEY]
+ );
+
+ const removed=new Set();
+
+ for(const [no,record] of Object.entries(removals)){
+  const removedAt=Date.parse(record?.at);
+
+  if(!Number.isFinite(removedAt))continue;
+
+  const entry=schedule[no];
+
+  let registeredAt=Date.parse(entry?.addedAtTime);
+
+  if(!Number.isFinite(registeredAt)){
+   registeredAt=Date.parse(entry?.addedAt);
+  }
+
+  if(Number.isFinite(registeredAt)&&
+     registeredAt>removedAt){
+   continue;
+  }
+
+  delete marked[no];
+  delete schedule[no];
+  removed.add(Number(no));
+ }
+
+ if(!removed.size)return next;
+
+ next['ilbbangSeq600Review']=JSON.stringify(marked);
+ next[REVIEW_SCHEDULE_KEY]=JSON.stringify(schedule);
+
+ const daily=parseObject(next[DAILY_REVIEW_KEY]);
+
+ for(const [date,state] of Object.entries(daily)){
+  if(!state||typeof state!=='object')continue;
+
+  const updated={...state};
+
+  updated.added=(state.added||[]).filter(
+   no=>!removed.has(Number(no))
+  );
+
+  if(Array.isArray(state.plan)){
+   updated.plan=state.plan.filter(entry=>
+    entry&&(
+     entry.kind==='regular'||
+     !removed.has(Number(entry.no))
+    )
+   );
+  }
+
+  daily[date]=updated;
+ }
+
+ next[DAILY_REVIEW_KEY]=JSON.stringify(daily);
+
+ return next;
+}
+
+function mergeFocusedSchedules(cloudValue,localValue){
+ const cloud=parseObject(cloudValue);
+ const local=parseObject(localValue);
+ const merged={};
+
+ function registrationTime(entry){
+  const exact=Date.parse(entry?.addedAtTime);
+  if(Number.isFinite(exact))return exact;
+
+  const date=Date.parse(entry?.addedAt);
+  return Number.isFinite(date)?date:-Infinity;
+ }
+
+ for(const key of new Set([
+  ...Object.keys(cloud),
+  ...Object.keys(local)
+ ])){
+  const no=Number(key);
+
+  if(!Number.isInteger(no)||no<1||no>600)continue;
+
+  const a=cloud[key];
+  const b=local[key];
+
+  if(!a&&!b)continue;
+  if(!a){merged[key]=b;continue;}
+  if(!b){merged[key]=a;continue;}
+
+  const ta=registrationTime(a);
+  const tb=registrationTime(b);
+
+  if(ta>tb){
+   merged[key]=a;
+  }else if(tb>ta){
+   merged[key]=b;
+  }else{
+   const dueA=String(a.dueDate||'');
+   const dueB=String(b.dueDate||'');
+
+   const latest=dueA>dueB?a:
+    dueB>dueA?b:
+    JSON.stringify(a)>JSON.stringify(b)?a:b;
+
+   merged[key]={
+    ...latest,
+    attempts:Math.max(
+     Number(a.attempts)||0,
+     Number(b.attempts)||0
+    )
+   };
+  }
+ }
+
+ return JSON.stringify(merged);
+}
+
+function mergeFocusedMigrationStates(cloudValue,localValue){
+ const merged={};
+
+ for(const source of [
+  parseObject(cloudValue),
+  parseObject(localValue)
+ ]){
+  for(const [profileId,state] of Object.entries(source)){
+   if(!profileId||!state)continue;
+   if(state.profileId!==profileId)continue;
+   if(state.version!==1)continue;
+   if(state.completed!==true)continue;
+
+   const time=Date.parse(state.completedAt);
+
+   if(!Number.isFinite(time))continue;
+
+   const previous=merged[profileId];
+
+   if(!previous||
+      time<Date.parse(previous.completedAt)||
+      (time===Date.parse(previous.completedAt)&&
+       JSON.stringify(state)>JSON.stringify(previous))){
+    merged[profileId]={...state};
+   }
+  }
+ }
+
+ return JSON.stringify(merged);
+}
+
+function mergeSpeakingScoreHistory(cloud,local){
+ function parse(raw){
+  try{
+   const value=JSON.parse(raw||'{}');
+   return value&&typeof value==='object'&&
+    !Array.isArray(value)?value:{};
+  }catch(e){
+   return {};
+  }
+ }
+
+ function actual(v){
+  return v&&Number.isFinite(v.percent)&&
+   v.source!=='recognition-error'&&
+   v.source!=='review-completion'&&
+   v.transcript!=='복습 정답 확인'&&
+   v.transcript!=='복습 말하기 통과';
+ }
+
+ const a=parse(cloud);
+ const b=parse(local);
+ const result={...a};
+
+ for(const [key,value] of Object.entries(b)){
+  const previous=result[key];
+
+  if(!previous){
+   result[key]=value;
+   continue;
+  }
+
+  if(!value||typeof value!=='object')continue;
+
+  const oldTime=Date.parse(previous.at)||0;
+  const newTime=Date.parse(value.at)||0;
+
+  let selected=previous;
+
+  if(actual(value)&&!actual(previous)){
+   selected=value;
+  }else if(actual(previous)&&!actual(value)){
+   selected=previous;
+  }else if(newTime>oldTime){
+   selected=value;
+  }else if(newTime===oldTime){
+   const oldOrder=Number(previous.scoreOrder)||0;
+   const newOrder=Number(value.scoreOrder)||0;
+
+   if(newOrder>oldOrder||
+      (newOrder===oldOrder&&
+       JSON.stringify(value)>JSON.stringify(previous))){
+    selected=value;
+   }
+  }
+
+  result[key]={
+   ...selected,
+   passed:!!(previous.passed||value.passed)
+  };
+ }
+
+ return JSON.stringify(result);
+}
+
+function mergeSnapshots(cloud,local){
+ const merged=mergeSnapshotsOriginal(cloud,local);
+
+ if(cloud?.[SPEAKING_PASS_KEY]||
+    local?.[SPEAKING_PASS_KEY]){
+  merged[SPEAKING_PASS_KEY]=
+   mergeSpeakingScoreHistory(
+    cloud?.[SPEAKING_PASS_KEY],
+    local?.[SPEAKING_PASS_KEY]
+   );
+ }
+
+
+ function dailyMap(snapshot){
+  try{
+   return JSON.parse(snapshot?.[DAILY_REVIEW_KEY]||'{}')||{};
+  }catch(e){
+   return {};
+  }
+ }
+
+ const a=dailyMap(cloud);
+ const b=dailyMap(local);
+ const result=dailyMap(merged);
+
+ for(const date of Object.keys(result)){
+  const state=result[date];
+  if(!state||typeof state!=='object')continue;
+
+  const completed=new Set(
+   (state.passed||[]).map(Number)
+  );
+
+  const focused=new Set();
+
+  for(const source of [a[date],b[date],state]){
+   if(!source)continue;
+
+   for(const no of source.focusedCompleted||[]){
+    if(completed.has(Number(no))){
+     focused.add(Number(no));
+    }
+   }
+
+   for(const entry of source.plan||[]){
+    if(entry.kind==='focused'&&
+       completed.has(Number(entry.no))){
+     focused.add(Number(entry.no));
+    }
+   }
+  }
+
+  state.focusedCompleted=[...focused];
+
+  if(!Array.isArray(state.plan))continue;
+
+  let remaining=Math.max(
+   0,DAILY_REVIEW_LIMIT-completed.size
+  );
+
+  let focusedRemaining=Math.max(
+   0,FOCUSED_REVIEW_QUOTA-focused.size
+  );
+
+  const seen=new Set(completed);
+
+  state.plan=state.plan.filter(entry=>{
+   const no=Number(entry.no);
+
+   if(!Number.isInteger(no)||no<1||no>600||
+      seen.has(no)||remaining<=0){
+    return false;
+   }
+
+   if(entry.kind==='focused'){
+    if(focusedRemaining<=0)return false;
+    focusedRemaining--;
+   }
+
+   seen.add(no);
+   remaining--;
+
+   return true;
+  });
+ }
+
+ if(Object.keys(result).length){
+  merged[DAILY_REVIEW_KEY]=JSON.stringify(result);
+ }
+
+ return merged;
+}
+
+function mergeSnapshotsOriginal(cloudData, localData) {
   const merged = { ...(cloudData || {}) };
   const mapKeys = ['ilbbangSeq600Records','ilbbangSeq600Checked','ilbbangSeq600Review',REVIEW_SCHEDULE_KEY,'ilbbangSeq600StarAwards','ilbbangSeq600RewardRequests','ilbbangKekeGrowthDays',SPEAKING_PASS_KEY,SPEAKING_ATTEMPT_KEY];
   for (const key of mapKeys) {
@@ -1618,10 +3793,93 @@ function mergeSnapshots(cloudData, localData) {
     const cloudDaily=parseObject(cloudData?.[DAILY_REVIEW_KEY]),localDaily=parseObject(localData?.[DAILY_REVIEW_KEY]),combined={...cloudDaily};
     for (const date of new Set([...Object.keys(cloudDaily),...Object.keys(localDaily)])) {
       const a=cloudDaily[date]||{},b=localDaily[date]||{};
-      combined[date]={added:[...new Set([...(a.added||[]),...(b.added||[])].map(Number))],passed:[...new Set([...(a.passed||[]),...(b.passed||[])].map(Number))]};
+      const validNo=no=>
+        Number.isInteger(no)&&no>=1&&no<=600;
+
+      const added=[...new Set([
+        ...(a.added||[]),
+        ...(b.added||[])
+      ].map(Number).filter(validNo))];
+
+      const passed=[...new Set([
+        ...(a.passed||[]),
+        ...(b.passed||[])
+      ].map(Number).filter(validNo))];
+
+      const state={...a,...b,added,passed};
+
+      const sourcePlan=Array.isArray(a.plan)
+        ?a.plan
+        :Array.isArray(b.plan)?b.plan:null;
+
+      if(sourcePlan!==null){
+        const seen=new Set(passed);
+        const plan=[];
+        const remaining=Math.max(
+          0,DAILY_REVIEW_LIMIT-passed.length
+        );
+
+        let focusedCount=0;
+
+        for(const entry of sourcePlan){
+          if(plan.length>=remaining)break;
+          if(!entry)continue;
+
+          const no=Number(entry.no);
+
+          if(!validNo(no)||seen.has(no))continue;
+
+          if(entry.kind==='focused'){
+            if(focusedCount>=FOCUSED_REVIEW_QUOTA)continue;
+            focusedCount++;
+          }
+
+          seen.add(no);
+          plan.push({...entry,no});
+        }
+
+        state.plan=plan;
+      }else{
+        delete state.plan;
+      }
+
+      combined[date]=state;
     }
     merged[DAILY_REVIEW_KEY]=JSON.stringify(combined);
   }
+  if(cloudData?.[REGULAR_REVIEW_KEY]!==undefined||
+     localData?.[REGULAR_REVIEW_KEY]!==undefined){
+    merged[REGULAR_REVIEW_KEY]=mergeRegularReviewHistory(
+      cloudData?.[REGULAR_REVIEW_KEY],
+      localData?.[REGULAR_REVIEW_KEY]
+    );
+  }
+
+  if(cloudData?.[FOCUSED_REMOVALS_KEY]!==undefined||
+     localData?.[FOCUSED_REMOVALS_KEY]!==undefined){
+    merged[FOCUSED_REMOVALS_KEY]=mergeFocusedRemovalHistory(
+      cloudData?.[FOCUSED_REMOVALS_KEY],
+      localData?.[FOCUSED_REMOVALS_KEY]
+    );
+  }
+
+  if(cloudData?.[REVIEW_SCHEDULE_KEY]!==undefined||
+     localData?.[REVIEW_SCHEDULE_KEY]!==undefined){
+    merged[REVIEW_SCHEDULE_KEY]=mergeFocusedSchedules(
+      cloudData?.[REVIEW_SCHEDULE_KEY],
+      localData?.[REVIEW_SCHEDULE_KEY]
+    );
+  }
+
+  if(cloudData?.[FOCUSED_MIGRATION_STATE_KEY]!==undefined||
+     localData?.[FOCUSED_MIGRATION_STATE_KEY]!==undefined){
+    merged[FOCUSED_MIGRATION_STATE_KEY]=
+      mergeFocusedMigrationStates(
+        cloudData?.[FOCUSED_MIGRATION_STATE_KEY],
+        localData?.[FOCUSED_MIGRATION_STATE_KEY]
+      );
+  }
+
   const resetAt=[cloudData?.[REVIEW_RESET_KEY],localData?.[REVIEW_RESET_KEY]]
     .filter(v=>typeof v==='string'&&v.trim()).sort().pop();
   if(resetAt){
@@ -1641,13 +3899,41 @@ function mergeSnapshots(cloudData, localData) {
     merged[REVIEW_SCHEDULE_KEY]=JSON.stringify(schedule);
     const daily=parseObject(merged[DAILY_REVIEW_KEY]);
     for(const date of Object.keys(daily)){
-      if(date<resetDay){delete daily[date];continue;}
       const state=daily[date]||{};
-      daily[date]={
-        added:[...new Set((state.added||[]).map(Number).filter(no=>!!marked[no]))],
-        passed:[...new Set((state.passed||[]).map(Number).filter(no=>!!marked[no]))]
-      };
+
+      const passed=[...new Set(
+        (state.passed||[]).map(Number).filter(no=>
+          Number.isInteger(no)&&no>=1&&no<=600
+        )
+      )];
+
+      const completed=new Set(passed);
+
+      const added=[...new Set(
+        (state.added||[]).map(Number).filter(no=>
+          date>=resetDay&&!!marked[no]
+        )
+      )];
+
+      const next={...state,added,passed};
+
+      if(Array.isArray(state.plan)){
+        next.plan=state.plan.filter(entry=>{
+          if(!entry)return false;
+
+          const no=Number(entry.no);
+
+          if(completed.has(no))return false;
+
+          if(entry.kind==='regular')return true;
+
+          return date>=resetDay&&!!marked[no];
+        });
+      }
+
+      daily[date]=next;
     }
+
     merged[DAILY_REVIEW_KEY]=JSON.stringify(daily);
   }
   for (const key of ['ilbbangSeq600Start','ilbbangSeqVoiceRate']) {
@@ -1657,7 +3943,7 @@ function mergeSnapshots(cloudData, localData) {
   for(const [k,v] of Object.entries(parseObject(localData?.[RECORD_EDITS_KEY])))if(!edits[k]||v.at>=edits[k].at)edits[k]=v;
   const records=parseObject(merged['ilbbangSeq600Records']);for(const [k,v] of Object.entries(edits))if(v.done)records[k]=true;else delete records[k];
   merged[RECORD_EDITS_KEY]=JSON.stringify(edits);merged['ilbbangSeq600Records']=JSON.stringify(records);
-  return merged;
+  return applyFocusedRemovalHistory(merged);
 }
 function applySnapshot(data) {
   suppressSync = true;
@@ -1960,6 +4246,438 @@ Storage.prototype.setItem = function(key, value) {
   originalSetItem.call(this, key, value);
   if (this === localStorage && CLOUD_KEYS.includes(String(key))) scheduleCloudSave();
 };
+function buildFullProfileMigrationBackup(
+ uid,cloud,localData,localProfileId
+){
+ if(typeof uid!=='string'||!uid.trim()){
+  throw new Error('Account identity required');
+ }
+
+ if(!cloud||typeof cloud!=='object'||
+    Array.isArray(cloud)){
+  throw new Error('Invalid cloud snapshot');
+ }
+
+ return JSON.parse(JSON.stringify({
+  version:1,
+  app:'book1-sequential',
+  uid,
+  createdAt:new Date().toISOString(),
+  originalCloud:cloud,
+  originalLocal:localData||{},
+  localProfileId:localProfileId||null
+ }));
+}
+
+function persistFullProfileMigrationBackup(backup){
+ if(!backup||
+    backup.version!==1||
+    !backup.uid||
+    !backup.originalCloud){
+  throw new Error('Invalid full profile backup');
+ }
+
+ const key='ilbbangFullProfileArchiveV1:'+
+  encodeURIComponent(backup.uid);
+
+ const existing=localStorage.getItem(key);
+
+ if(existing!==null){
+  const saved=JSON.parse(existing);
+
+  if(saved.version!==1||
+     saved.uid!==backup.uid||
+     !saved.originalCloud){
+   throw new Error('Existing full backup invalid');
+  }
+
+  if(JSON.stringify(saved.originalCloud)!==
+     JSON.stringify(backup.originalCloud)||
+     JSON.stringify(saved.originalLocal)!==
+     JSON.stringify(backup.originalLocal)||
+     saved.localProfileId!==backup.localProfileId){
+   throw new Error('Full backup conflict: original preserved');
+  }
+
+  return saved;
+ }
+
+ const payload=JSON.stringify(backup);
+
+ localStorage.setItem(key,payload);
+
+ if(localStorage.getItem(key)!==payload){
+  throw new Error('Full profile backup verification failed');
+ }
+
+ return JSON.parse(payload);
+}
+
+function prepareAllProfileMigrations(
+ uid,profileList,allData,todayKey
+){
+ if(typeof uid!=='string'||!uid.trim()){
+  throw new Error('Account identity required');
+ }
+
+ if(!Array.isArray(profileList)||!profileList.length){
+  throw new Error('Profile list required');
+ }
+
+ if(!allData||typeof allData!=='object'||
+    Array.isArray(allData)){
+  throw new Error('Invalid profile data');
+ }
+
+ const ids=new Set();
+
+ for(const profile of profileList){
+  if(!profile||
+     typeof profile.id!=='string'||
+     !profile.id.trim()||
+     ids.has(profile.id)){
+   throw new Error('Invalid or duplicate profile identity');
+  }
+
+  ids.add(profile.id);
+ }
+
+ const next={...allData};
+ const summaries=[];
+ let changed=false;
+
+ for(const profile of profileList){
+  const id=profile.id;
+
+  const original=Object.prototype.hasOwnProperty.call(
+   allData,id
+  )?allData[id]:{};
+
+  const result=prepareSafeFocusedMigration(
+   uid,id,original,todayKey
+  );
+
+  if(result.changed){
+   if(result.backupVerified!==true){
+    throw new Error('Profile backup not verified');
+   }
+
+   next[id]=result.snapshot;
+   changed=true;
+  }
+
+  summaries.push({
+   profileId:id,
+   name:profile.name||'Profile',
+   changed:result.changed,
+   summary:result.summary||null
+  });
+ }
+
+ return {
+  changed,
+  profileData:next,
+  summaries
+ };
+}
+
+async function commitVerifiedLoginSnapshot(
+ uid,ref,expectedCloud,nextData
+){
+ if(currentUid!==uid||auth.currentUser?.uid!==uid){
+  throw new Error('Account context changed');
+ }
+
+ return runTransaction(db,async transaction=>{
+  const latest=await transaction.get(ref);
+
+  if(currentUid!==uid||auth.currentUser?.uid!==uid){
+   throw new Error('Account context changed');
+  }
+
+  const actual=latest.exists()?latest.data():null;
+
+  if(JSON.stringify(actual)!==
+     JSON.stringify(expectedCloud)){
+   throw new Error(
+    '다른 기기에서 기록이 변경되었어요. 다시 연결해 주세요.'
+   );
+  }
+
+  transaction.set(ref,{
+   ...nextData,
+   updatedAt:serverTimestamp()
+  },{merge:true});
+
+  return true;
+ });
+}
+
+function exportFullProfileMigrationBackup(uid){
+ if(typeof uid!=='string'||!uid.trim()){
+  throw new Error('Account identity required');
+ }
+
+ if(currentUid!==uid||auth.currentUser?.uid!==uid){
+  throw new Error('Account context changed');
+ }
+
+ const key='ilbbangFullProfileArchiveV1:'+
+  encodeURIComponent(uid);
+
+ const raw=localStorage.getItem(key);
+
+ if(!raw){
+  throw new Error('Verified backup not found');
+ }
+
+ const backup=JSON.parse(raw);
+
+ if(backup.version!==1||
+    backup.uid!==uid||
+    backup.app!=='book1-sequential'||
+    !backup.originalCloud){
+  throw new Error('Invalid backup');
+ }
+
+ const date=new Date().toISOString()
+  .replace(/[:.]/g,'-');
+
+ const filename=
+  'Ilbbang1-AllProfiles-Backup-'+date+'.json';
+
+ const blob=new Blob(
+  [JSON.stringify(backup,null,2)],
+  {type:'application/json;charset=utf-8'}
+ );
+
+ const url=URL.createObjectURL(blob);
+ const link=document.createElement('a');
+
+ link.href=url;
+ link.download=filename;
+
+ document.body.appendChild(link);
+
+ try{
+  link.click();
+ }finally{
+  link.remove();
+  setTimeout(()=>URL.revokeObjectURL(url),30000);
+ }
+
+ return filename;
+}
+
+async function verifyExternalMigrationBackup(uid,file){
+ if(currentUid!==uid||auth.currentUser?.uid!==uid){
+  throw new Error('Account context changed');
+ }
+
+ if(!file||typeof file.text!=='function'){
+  throw new Error('Backup file required');
+ }
+
+ const key='ilbbangFullProfileArchiveV1:'+
+  encodeURIComponent(uid);
+
+ const original=localStorage.getItem(key);
+
+ if(!original){
+  throw new Error('Original backup not found');
+ }
+
+ const expected=JSON.parse(original);
+ const actual=JSON.parse(await file.text());
+
+ if(currentUid!==uid||auth.currentUser?.uid!==uid){
+  throw new Error('Account context changed');
+ }
+
+ if(expected.version!==1||
+    expected.uid!==uid||
+    expected.app!=='book1-sequential'||
+    !expected.originalCloud){
+  throw new Error('Invalid original backup');
+ }
+
+ if(JSON.stringify(expected)!==JSON.stringify(actual)){
+  throw new Error('Backup contents mismatch');
+ }
+
+ if(localStorage.getItem(key)!==original){
+  throw new Error('Original backup changed');
+ }
+
+ return {
+  verified:true,
+  uid,
+  original
+ };
+}
+
+async function prepareVerifiedAccountMigration(
+ uid,file,todayKey
+){
+ const verification=
+  await verifyExternalMigrationBackup(uid,file);
+
+ if(verification.verified!==true||
+    verification.uid!==uid){
+  throw new Error('External backup not verified');
+ }
+
+ if(currentUid!==uid||auth.currentUser?.uid!==uid){
+  throw new Error('Account context changed');
+ }
+
+ const backup=JSON.parse(verification.original);
+ const cloud=backup.originalCloud;
+
+ if(!Array.isArray(cloud.profiles)||
+    !cloud.profiles.length){
+  throw new Error('Profile list missing');
+ }
+
+ const allData={
+  ...(cloud.profileData||{})
+ };
+
+ const localId=backup.localProfileId;
+ const localData=backup.originalLocal||{};
+
+ if(Object.keys(localData).length){
+  if(!localId||
+     !cloud.profiles.some(p=>p.id===localId)){
+   throw new Error('Local profile identity not verified');
+  }
+
+  allData[localId]=mergeSnapshots(
+   allData[localId]||{},
+   localData
+  );
+ }
+
+ const result=prepareAllProfileMigrations(
+  uid,
+  cloud.profiles,
+  allData,
+  todayKey
+ );
+
+ return {
+  uid,
+  expectedCloud:cloud,
+  profiles:cloud.profiles,
+  profileData:result.profileData,
+  summaries:result.summaries,
+  changed:result.changed,
+  backupVerified:true
+ };
+}
+
+async function executeVerifiedAccountMigration(file){
+ if(!syncReady||!currentUid||switchingProfile){
+  throw new Error('먼저 동기화를 완료해 주세요.');
+ }
+
+ if(activeNo!==null||reviewListening){
+  throw new Error('녹음을 마친 뒤 진행해 주세요.');
+ }
+
+ const uid=currentUid;
+ const selectedId=activeProfileId;
+ const originalLocal=JSON.stringify(readLocalSnapshot());
+
+ switchingProfile=true;
+
+ clearTimeout(saveTimer);
+ saveTimer=null;
+
+ try{
+  const result=await prepareVerifiedAccountMigration(
+   uid,file,iso(new Date())
+  );
+
+  if(result.backupVerified!==true||
+     result.uid!==uid){
+   throw new Error('백업 확인 실패');
+  }
+
+  if(currentUid!==uid||
+     auth.currentUser?.uid!==uid||
+     activeProfileId!==selectedId||
+     JSON.stringify(readLocalSnapshot())!==originalLocal){
+   throw new Error('학습 기록이 변경되었어요.');
+  }
+
+  const archived=JSON.parse(
+   localStorage.getItem(
+    'ilbbangFullProfileArchiveV1:'+
+    encodeURIComponent(uid)
+   )
+  );
+
+  if(archived.localProfileId!==selectedId||
+     JSON.stringify(archived.originalLocal)!==originalLocal){
+   throw new Error('현재 기록과 백업이 달라요. 최신 백업이 필요해요.');
+  }
+
+  if(!result.profiles.some(p=>p.id===selectedId)){
+   throw new Error('현재 프로필을 확인할 수 없어요.');
+  }
+
+  const ref=doc(db,'ilbbangUsers',uid);
+
+  await commitVerifiedLoginSnapshot(
+   uid,ref,result.expectedCloud,{
+    profiles:result.profiles,
+    activeProfileId:selectedId,
+    profileData:result.profileData
+   }
+  );
+
+  if(currentUid!==uid||
+     auth.currentUser?.uid!==uid||
+     activeProfileId!==selectedId){
+   throw new Error('계정이 변경되었어요. 다시 동기화해 주세요.');
+  }
+
+  profiles=result.profiles;
+  profileData=result.profileData;
+
+  lastCloudData=profileData[selectedId]||{};
+
+  previewDay=null;
+  reviewCurrentNo=null;
+  reviewFallbackNo=null;
+  reviewFallbackMode=null;
+  reviewPassedInSession=0;
+  reviewSessionTotal=0;
+
+  for(const k of Object.keys(reviewAttemptCounts)){
+   delete reviewAttemptCounts[k];
+  }
+
+  for(const k of Object.keys(reviewMatched)){
+   delete reviewMatched[k];
+  }
+
+  applySnapshot(lastCloudData);
+  updateProfileControls();
+
+  status('전체 프로필 복습 기록 정리 완료');
+
+  return result.summaries;
+
+ }finally{
+  switchingProfile=false;
+  if(syncReady&&currentUid===uid){
+   scheduleCloudSave();
+  }
+ }
+}
+
 async function loadAndMergeCloud(user) {
   currentUid = user.uid;
   syncReady = false;
@@ -1974,8 +4692,11 @@ async function loadAndMergeCloud(user) {
       activeProfileId = DEFAULT_PROFILE.id;
       localStorage.setItem(ACTIVE_PROFILE_KEY, activeProfileId);
       profileData = {[activeProfileId]: localData};
-      await setDoc(ref, { profiles, activeProfileId, profileData, updatedAt: serverTimestamp() });
-      lastCloudData = allData[savingProfileId];
+      await commitVerifiedLoginSnapshot(
+        user.uid,ref,null,
+        {profiles,activeProfileId,profileData}
+      );
+      lastCloudData = localData;
       syncReady = true;
     if (window.IlbbangAndroid && typeof registerNativeFcmTokenIfReady === 'function') registerNativeFcmTokenIfReady().catch(e => console.warn('Android FCM token sync pending', e));
       status('☁️ 첫 동기화 완료 · 기존 기록을 첫 프로필에 보관했어요.');
@@ -1996,7 +4717,10 @@ async function loadAndMergeCloud(user) {
       const prior = profileData[activeProfileId] || {};
       const merged = savedProfileForMerge === activeProfileId || (!savedProfileForMerge && !Object.keys(prior).length) ? mergeSnapshots(prior, localData) : prior;
       profileData[activeProfileId] = merged;
-      await setDoc(ref, { profiles, activeProfileId, profileData, updatedAt: serverTimestamp() });
+      await commitVerifiedLoginSnapshot(
+        user.uid,ref,cloud,
+        {profiles,activeProfileId,profileData}
+      );
       lastCloudData = merged;
       applySnapshot(merged);
       syncReady = true;
@@ -2039,31 +4763,121 @@ async function loadAndMergeCloud(user) {
   }
 }
 async function switchProfile(nextId) {
-  if (!syncReady || nextId === activeProfileId) return;
-  switchingProfile = true;
+  if (!syncReady || !currentUid ||
+      switchingProfile || nextId === activeProfileId) {
+    $login('profileSelect').value = activeProfileId;
+    return;
+  }
+
+  if (!profiles.some(p=>p.id===nextId)) {
+    $login('profileSelect').value = activeProfileId;
+    return;
+  }
+
+  if (activeNo!==null || reviewListening) {
+    $login('profileSelect').value = activeProfileId;
+    message('녹음을 마친 뒤 프로필을 변경해 주세요.');
+    return;
+  }
+
+  const uid=currentUid;
+  const previousId=activeProfileId;
+  const selector=$login('profileSelect');
+
+  switchingProfile=true;
+  selector.disabled=true;
+
+  clearTimeout(saveTimer);
+  saveTimer=null;
+
   try {
-    profileData[activeProfileId] = readLocalSnapshot();
-    const ref = doc(db, 'ilbbangUsers', currentUid);
-    await runTransaction(db, async transaction => {
-      const snap = await transaction.get(ref);
-      const cloud = snap.exists() ? snap.data() : {};
-      const allData = {...(cloud.profileData || {}), [activeProfileId]: readLocalSnapshot()};
-      transaction.set(ref, {profiles, activeProfileId:nextId, profileData:allData, updatedAt:serverTimestamp()});
-      profileData = allData;
+    const ref=doc(db,'ilbbangUsers',uid);
+
+    const result=await runTransaction(db,async transaction=>{
+      const snap=await transaction.get(ref);
+      const cloud=snap.exists()?snap.data():{};
+
+      if(currentUid!==uid ||
+         activeProfileId!==previousId ||
+         !syncReady){
+        throw new Error('Profile changed during save');
+      }
+
+      const latestProfiles=
+        Array.isArray(cloud.profiles)&&cloud.profiles.length
+        ?cloud.profiles:profiles;
+
+      if(!latestProfiles.some(p=>p.id===nextId) ||
+         !latestProfiles.some(p=>p.id===previousId)){
+        throw new Error('Profile no longer exists');
+      }
+
+      const allData={
+        ...(cloud.profileData||{})
+      };
+
+      allData[previousId]=mergeSnapshots(
+        allData[previousId],
+        readLocalSnapshot()
+      );
+
+      transaction.set(ref,{
+        profiles:latestProfiles,
+        activeProfileId:nextId,
+        profileData:allData,
+        updatedAt:serverTimestamp()
+      });
+
+      return {
+        profiles:latestProfiles,
+        allData
+      };
     });
-    activeProfileId = nextId;
-    localStorage.setItem(ACTIVE_PROFILE_KEY, activeProfileId);
-    const selected = profileData[nextId] || {};
+
+    if(currentUid!==uid ||
+       activeProfileId!==previousId ||
+       !syncReady){
+      throw new Error('Profile context changed');
+    }
+
+    profiles=result.profiles;
+    profileData=result.allData;
+
+    activeProfileId=nextId;
+    localStorage.setItem(ACTIVE_PROFILE_KEY,nextId);
+
+    const selected=profileData[nextId]||{};
+    lastCloudData=selected;
+
+    previewDay=null;
+    reviewCurrentNo=null;
+    reviewFallbackNo=null;
+    reviewFallbackMode=null;
+    reviewPassedInSession=0;
+    reviewSessionTotal=0;
+
+    for(const k of Object.keys(reviewAttemptCounts)){
+      delete reviewAttemptCounts[k];
+    }
+
+    for(const k of Object.keys(reviewMatched)){
+      delete reviewMatched[k];
+    }
+
     applySnapshot(selected);
-    lastCloudData = selected;
     updateProfileControls();
     window.ilbbangRefreshMinseoFootball?.();
-    status(`☁️ ${profiles.find(p=>p.id===nextId)?.name || '프로필'} 프로필로 전환했어요.`);
-  } catch (error) {
-    message('프로필 전환 실패: ' + error.message);
-    $login('profileSelect').value = activeProfileId;
-  } finally { switchingProfile = false; }
+
+    status(`☁️ ${profiles.find(p=>p.id===nextId)?.name||'프로필'} 프로필로 전환했어요.`);
+  } catch(error) {
+    message('프로필 전환 실패: '+error.message);
+    selector.value=activeProfileId;
+  } finally {
+    switchingProfile=false;
+    selector.disabled=false;
+  }
 }
+
 $login('profileSelect').onchange = e => switchProfile(e.target.value);
 $login('addProfile').onclick = async () => {
   if (profiles.length >= PROFILE_LIMIT) return;
@@ -2163,6 +4977,164 @@ $login('syncNow').onclick = () => {
   if (!auth.currentUser) { message('먼저 공용 계정으로 로그인해 주세요.'); return; }
   saveCloudSnapshot('manual');
 };
+async function createAccountMigrationBackup(){
+ if(!syncReady||!currentUid||switchingProfile||
+    !parentSettingsUnlocked){
+  throw new Error('부모 인증 및 동기화가 필요해요.');
+ }
+
+ if(activeNo!==null||reviewListening){
+  throw new Error('녹음을 마친 뒤 진행해 주세요.');
+ }
+
+ const uid=currentUid;
+ const selectedId=activeProfileId;
+
+ switchingProfile=true;
+
+ clearTimeout(saveTimer);
+ saveTimer=null;
+
+ try{
+  const ref=doc(db,'ilbbangUsers',uid);
+  const snap=await getDoc(ref);
+
+  if(!snap.exists()||snap.metadata.fromCache){
+   throw new Error('최신 서버 기록을 확인할 수 없어요.');
+  }
+
+  if(currentUid!==uid||
+     auth.currentUser?.uid!==uid||
+     activeProfileId!==selectedId||
+     !parentSettingsUnlocked){
+   throw new Error('계정 또는 프로필이 변경되었어요.');
+  }
+
+  const cloud=snap.data();
+
+  if(!Array.isArray(cloud.profiles)||
+     !cloud.profiles.some(p=>p.id===selectedId)){
+   throw new Error('프로필을 확인할 수 없어요.');
+  }
+
+  const backup=buildFullProfileMigrationBackup(
+   uid,cloud,readLocalSnapshot(),selectedId
+  );
+
+  persistFullProfileMigrationBackup(backup);
+
+  return exportFullProfileMigrationBackup(uid);
+
+ }finally{
+  switchingProfile=false;
+ }
+}
+
+function installAccountMigrationControls(){
+ const syncButton=$login('syncNow');
+
+ if(!syncButton||
+    document.getElementById('book1MigrationControls')){
+  return;
+ }
+
+ const panel=document.createElement('div');
+ panel.id='book1MigrationControls';
+ panel.style.cssText=
+  'display:grid;gap:8px;margin:12px 0;';
+
+ const backupButton=document.createElement('button');
+ backupButton.type='button';
+ backupButton.textContent='전체 프로필 원본 백업';
+
+ const migrateButton=document.createElement('button');
+ migrateButton.type='button';
+ migrateButton.textContent='기존 복습 기록 정리';
+
+ const picker=document.createElement('input');
+ picker.type='file';
+ picker.accept='.json,application/json';
+ picker.style.display='none';
+
+ const feedback=document.createElement('div');
+ feedback.style.cssText='font-size:13px;white-space:pre-wrap;';
+
+ backupButton.onclick=async()=>{
+  backupButton.disabled=true;
+
+  try{
+   const filename=await createAccountMigrationBackup();
+
+   feedback.textContent=
+    '백업 다운로드 요청 완료: '+filename+
+    '\n파일이 저장되었는지 확인해 주세요.';
+
+  }catch(error){
+   feedback.textContent=error.message;
+  }finally{
+   backupButton.disabled=false;
+  }
+ };
+
+ migrateButton.onclick=()=>{
+  if(!parentSettingsUnlocked){
+   feedback.textContent='먼저 부모 인증을 해 주세요.';
+   return;
+  }
+
+  if(!syncReady||!currentUid){
+   feedback.textContent='먼저 동기화해 주세요.';
+   return;
+  }
+
+  picker.value='';
+  picker.click();
+ };
+
+ picker.onchange=async()=>{
+  const file=picker.files?.[0];
+
+  if(!file)return;
+
+  if(!parentSettingsUnlocked){
+   feedback.textContent='부모 인증이 필요해요.';
+   return;
+  }
+
+  backupButton.disabled=true;
+  migrateButton.disabled=true;
+
+  try{
+   const results=await executeVerifiedAccountMigration(file);
+
+   feedback.textContent=results.map(p=>{
+    if(!p.changed)return p.name+': 이미 정리 완료';
+
+    const s=p.summary||{};
+
+    return p.name+
+     ': 유지 '+(s.kept||0)+
+     ', 제외 '+(s.removed||0)+
+     ', 백업 보존 '+(s.archived||0);
+   }).join('\n');
+
+  }catch(error){
+   feedback.textContent='정리 중단: '+error.message;
+  }finally{
+   backupButton.disabled=false;
+   migrateButton.disabled=false;
+  }
+ };
+
+ panel.append(
+  backupButton,migrateButton,picker,feedback
+ );
+
+ syncButton.insertAdjacentElement('afterend',panel);
+}
+
+installAccountMigrationControls();
+
 onAuthStateChanged(auth, async user => {
   if (!user) {
     syncReady = false; currentUid = null; parentSettingsUnlocked = false; window.ilbbangOnParentSettingsChanged?.();
